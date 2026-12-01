@@ -10,11 +10,17 @@
 # Stage, check, then publish. Nothing here writes to a serving table directly:
 #   * each table is rebuilt as catbird.<table>__stage;
 #   * the stages are checked (not empty, not suddenly much smaller);
-#   * only then is each one swapped in with EXCHANGE TABLES, which is atomic;
-#   * the table that was serving is kept as catbird.<table>__prev until the next
-#     successful run replaces it. A failed run leaves the serving tables as they were.
-# So at most one __stage and one __prev exist per table; both are dropped and remade
-# by the next run. Roll one table back with:
+#   * before swapping, pre-exchange table UUIDs are recorded in
+#     catbird.refresh_phase2__publish_journal and any existing catbird.<table>__prev
+#     is parked at catbird.<table>__prev_old (never dropped up front);
+#   * only then is each one swapped in with EXCHANGE TABLES (atomic) and the table
+#     that was serving (now at __stage) renamed to catbird.<table>__prev, after
+#     which __prev_old and the journal are dropped;
+#   * if publication exits mid-swap or before the backup rename, startup recovery
+#     on the next run moves already-exchanged __stage tables to __prev (and restores
+#     __prev_old for tables not yet exchanged) before dropping any __stage table.
+# A failed staging run leaves serving and __prev tables as they were.
+# Roll one table back with:
 #   clickhouse-client -q "EXCHANGE TABLES catbird.<table> AND catbird.<table>__prev"
 #
 # Knobs (environment):
@@ -25,7 +31,7 @@
 #   REFRESH_SPILL_BYTES            GROUP BY / ORDER BY spill to disk past this (1 GB)
 #   REFRESH_VOTE_PASSES            slices for step 4's vote grouping (default 8)
 #   REFRESH_MAX_THREADS            query threads (default 4, leaves room for ingest)
-set -euo pipefail
+set -Eeuo pipefail
 
 VERSION="${1:-$(clickhouse-client -q "SELECT toString(version) FROM catbird.known_for ORDER BY version DESC LIMIT 1")}"
 if [[ -z "$VERSION" ]]; then
@@ -37,8 +43,13 @@ POL_REGEX='\\b(trump|biden|kamala|harris|vance|walz|desantis|obama|pelosi|schume
 HEAT_REGEX='\\b(idiot|idiots|moron|morons|scumbag|disgusting|pathetic|coward|cowards|evil|vile|despicable|trash|clown|clowns|liar|liars|corrupt|grifter|grifters|traitor|traitors|braindead|delusional|unhinged|deranged|hypocrite|bootlicker|shill|hack|nazis|bigot|embarrassing|shameful|ridiculous|absurd|laughable|dishonest|bad faith|gaslighting|propaganda|disgrace|outrageous|incompetent|malpractice|complicit|cowardice|ratioed|cope harder|utterly clueless|worst take)\\b'
 
 TABLES=(interested_in producer_influence author_mode_mix item_communities community_items community_directory)
+TABLES_SQL="$(printf "'%s'," "${TABLES[@]}")"
+TABLES_SQL="${TABLES_SQL%,}"
 # Scratch tables of steps 4 and 5; they exist only while a run is in flight.
 HELPERS=(item_communities__posts item_communities__eng item_communities__votes community_items__cand community_items__top)
+# Publish journal recording pre-exchange table UUIDs so interrupted publishes can be
+# recovered without startup cleanup dropping already-exchanged __stage tables.
+PUBLISH_JOURNAL="refresh_phase2__publish_journal"
 PUBLISH="${REFRESH_PUBLISH:-1}"
 MIN_ROW_RATIO_PCT="${REFRESH_MIN_ROW_RATIO_PCT:-50}"
 RUN_ID="intel-refresh-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -75,7 +86,92 @@ summary() {
     ORDER BY event_time_microseconds
     FORMAT TSV" 2>/dev/null || true
 }
-trap 'echo "refresh $RUN_ID FAILED; serving tables were not changed by this run" >&2; summary >&2' ERR
+PUBLISH_STATE="staging"
+on_err() {
+  trap - ERR
+  case "$PUBLISH_STATE" in
+    recovering)
+      echo "refresh $RUN_ID FAILED while recovering an interrupted publish; serving tables were not changed" >&2
+      ;;
+    staging)
+      echo "refresh $RUN_ID FAILED; serving tables were not changed by this run" >&2
+      ;;
+    publishing)
+      echo "refresh $RUN_ID FAILED during publish; pending rollback tables will be recovered on the next run" >&2
+      ;;
+    post_publish)
+      echo "refresh $RUN_ID FAILED during post-publish cleanup; new tables are serving and rollback tables are preserved" >&2
+      ;;
+  esac
+  summary >&2
+}
+trap on_err ERR
+
+table_uuid() {
+  local name="$1"
+  ch -q "SELECT toString(uuid) FROM system.tables WHERE database = 'catbird' AND name = '${name}'"
+}
+
+recover_interrupted_publish() {
+  local journal_uuid t old_serving_uuid stage_uuid prev_uuid prev_old_uuid
+  journal_uuid="$(table_uuid "$PUBLISH_JOURNAL")"
+  if [[ -n "$journal_uuid" ]]; then
+    PUBLISH_STATE="recovering"
+    echo "refresh $RUN_ID: recovering interrupted publish from catbird.${PUBLISH_JOURNAL}" >&2
+    for t in "${TABLES[@]}"; do
+      old_serving_uuid="$(ch -q "SELECT toString(old_serving_uuid) FROM catbird.${PUBLISH_JOURNAL} WHERE table_name = '${t}' LIMIT 1")"
+      stage_uuid="$(table_uuid "${t}__stage")"
+      prev_uuid="$(table_uuid "${t}__prev")"
+      prev_old_uuid="$(table_uuid "${t}__prev_old")"
+
+      if [[ -n "$old_serving_uuid" && -n "$stage_uuid" && "$stage_uuid" == "$old_serving_uuid" ]]; then
+        # Exchange already happened for this table, so __stage holds the previously
+        # served generation; preserve it as __prev before startup cleanup runs.
+        if [[ -n "$prev_uuid" ]]; then
+          if [[ -n "$prev_old_uuid" ]]; then
+            ch -q "DROP TABLE catbird.${t}__prev_old SYNC"
+          fi
+          ch -q "RENAME TABLE catbird.${t}__prev TO catbird.${t}__prev_old"
+          prev_old_uuid="$prev_uuid"
+        fi
+        echo "  recovering ${t}: preserving exchanged catbird.${t}__stage as catbird.${t}__prev" >&2
+        ch -q "RENAME TABLE catbird.${t}__stage TO catbird.${t}__prev"
+        if [[ -n "$prev_old_uuid" ]]; then
+          ch -q "DROP TABLE catbird.${t}__prev_old SYNC"
+        fi
+      elif [[ -n "$prev_old_uuid" ]]; then
+        if [[ -z "$prev_uuid" ]]; then
+          # Exchange did not happen for this table (or was manually rolled back);
+          # restore the parked rollback generation from __prev_old.
+          echo "  recovering ${t}: restoring catbird.${t}__prev_old to catbird.${t}__prev" >&2
+          ch -q "RENAME TABLE catbird.${t}__prev_old TO catbird.${t}__prev"
+        else
+          # __prev is already in place; drop the superseded __prev_old backup.
+          ch -q "DROP TABLE catbird.${t}__prev_old SYNC"
+        fi
+      fi
+    done
+    ch -q "DROP TABLE IF EXISTS catbird.${PUBLISH_JOURNAL} SYNC"
+    PUBLISH_STATE="staging"
+  else
+    # Defense in depth: if __prev_old was left behind without a journal, restore it
+    # whenever __prev is missing or drop it once __prev is present.
+    for t in "${TABLES[@]}"; do
+      prev_uuid="$(table_uuid "${t}__prev")"
+      prev_old_uuid="$(table_uuid "${t}__prev_old")"
+      if [[ -n "$prev_old_uuid" ]]; then
+        PUBLISH_STATE="recovering"
+        if [[ -z "$prev_uuid" ]]; then
+          echo "refresh $RUN_ID: restoring catbird.${t}__prev_old to catbird.${t}__prev" >&2
+          ch -q "RENAME TABLE catbird.${t}__prev_old TO catbird.${t}__prev"
+        else
+          ch -q "DROP TABLE catbird.${t}__prev_old SYNC"
+        fi
+        PUBLISH_STATE="staging"
+      fi
+    done
+  fi
+}
 
 engine="$(ch -q "SELECT engine FROM system.databases WHERE name = 'catbird'")"
 if [[ "$engine" != "Atomic" && "$engine" != "Shared" ]]; then
@@ -84,6 +180,7 @@ if [[ "$engine" != "Atomic" && "$engine" != "Shared" ]]; then
 fi
 
 echo "refresh $RUN_ID: version=$VERSION publish=$PUBLISH"
+recover_interrupted_publish
 for h in "${HELPERS[@]}"; do
   ch -q "DROP TABLE IF EXISTS catbird.${h} SYNC"
 done
@@ -811,17 +908,65 @@ if [[ "$PUBLISH" != "1" ]]; then
 fi
 
 # ---- publish ------------------------------------------------------------------------
+# Record pre-exchange UUIDs before touching __prev or running EXCHANGE TABLES, and park
+# existing __prev tables at __prev_old instead of dropping them up front. If publication
+# is interrupted anywhere before completion, recover_interrupted_publish on the next run
+# preserves any already-exchanged __stage tables as __prev and restores __prev_old for
+# unexchanged tables before startup cleanup drops __stage.
+ch -q "
+  CREATE TABLE catbird.${PUBLISH_JOURNAL}
+  ENGINE = MergeTree ORDER BY table_name AS
+  SELECT
+    serving.name AS table_name,
+    serving.uuid AS old_serving_uuid,
+    stage.uuid AS new_stage_uuid
+  FROM (
+    SELECT name, concat(name, '__stage') AS stage_name, uuid
+    FROM system.tables
+    WHERE database = 'catbird' AND name IN (${TABLES_SQL})
+  ) AS serving
+  INNER JOIN (
+    SELECT name, uuid
+    FROM system.tables
+    WHERE database = 'catbird'
+  ) AS stage ON serving.stage_name = stage.name"
+
+journal_rows="$(ch -q "
+  SELECT countIf(
+    old_serving_uuid != toUUID('00000000-0000-0000-0000-000000000000')
+    AND new_stage_uuid != toUUID('00000000-0000-0000-0000-000000000000')
+    AND old_serving_uuid != new_stage_uuid
+  )
+  FROM catbird.${PUBLISH_JOURNAL}")"
+if (( journal_rows != ${#TABLES[@]} )); then
+  echo "refresh $RUN_ID: expected ${#TABLES[@]} valid tables in publish journal, found ${journal_rows}; aborting publish" >&2
+  ch -q "DROP TABLE IF EXISTS catbird.${PUBLISH_JOURNAL} SYNC"
+  summary >&2
+  exit 1
+fi
+
+PUBLISH_STATE="publishing"
 for t in "${TABLES[@]}"; do
-  ch -q "DROP TABLE IF EXISTS catbird.${t}__prev SYNC"
+  prev_uuid="$(table_uuid "${t}__prev")"
+  if [[ -n "$prev_uuid" ]]; then
+    ch -q "DROP TABLE IF EXISTS catbird.${t}__prev_old SYNC"
+    ch -q "RENAME TABLE catbird.${t}__prev TO catbird.${t}__prev_old"
+  fi
 done
 {
   for t in "${TABLES[@]}"; do
     echo "EXCHANGE TABLES catbird.${t} AND catbird.${t}__stage;"
   done
+  for t in "${TABLES[@]}"; do
+    echo "RENAME TABLE catbird.${t}__stage TO catbird.${t}__prev;"
+  done
 } | ch --multiquery
+
+PUBLISH_STATE="post_publish"
 for t in "${TABLES[@]}"; do
-  ch -q "RENAME TABLE catbird.${t}__stage TO catbird.${t}__prev"
+  ch -q "DROP TABLE IF EXISTS catbird.${t}__prev_old SYNC"
 done
+ch -q "DROP TABLE IF EXISTS catbird.${PUBLISH_JOURNAL} SYNC"
 for h in "${HELPERS[@]}"; do
   ch -q "DROP TABLE IF EXISTS catbird.${h} SYNC"
 done

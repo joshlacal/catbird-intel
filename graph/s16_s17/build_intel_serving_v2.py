@@ -57,6 +57,19 @@ def resolve_s17_file(filename: str) -> pathlib.Path:
     if cand.exists():
         return cand
     return S17_SIGNALS_DIR / filename
+
+
+def resolve_card_centroids_file() -> pathlib.Path:
+    # A custom build directory takes precedence over artifacts from the default run.
+    candidates = (
+        S17_DIR / "card_centroids_serving.npz",
+        S17_DIR / "card_centroids.npz",
+        S17_SIGNALS_DIR / "card_centroids_serving.npz",
+        S17_SIGNALS_DIR / "card_centroids.npz",
+    )
+    return next((path for path in candidates if path.is_file()), candidates[-1])
+
+
 _B32_SET = set("abcdefghijklmnopqrstuvwxyz234567")
 
 
@@ -664,10 +677,10 @@ def build_bundle(
         if did in catalog_did_set and len(oct_by_did[did]) < 4:
             oct_by_did[did].append(str(uri))
 
-    # Load 256d centroids (card_centroids.npz)
-    npz = np.load(resolve_s17_file("card_centroids.npz"))
-    cid_to_cent_idx = {int(c): i for i, c in enumerate(npz["cids"].tolist())}
-    cent_posts = npz["cent_posts"].astype(np.float32)
+    # The serving archive includes communities rescued during the card build.
+    with np.load(resolve_card_centroids_file()) as centroids:
+        cid_to_cent_idx = {int(c): i for i, c in enumerate(centroids["cids"].tolist())}
+        cent_posts = centroids["cent_posts"].astype(np.float32)
 
     # First pass: compute document frequency of aggregate community terms across 1,016 communities
     comm_raw_tokens: dict[int, collections.Counter[str]] = {}

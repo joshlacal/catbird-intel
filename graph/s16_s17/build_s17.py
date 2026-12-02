@@ -676,7 +676,7 @@ def augment_card_centroids_npz(
         if key in known_ext and arr.ndim >= 1 and arr.shape[0] == n_orig:
             ext = known_ext[key].astype(arr.dtype, copy=False)
             out[key] = np.concatenate([arr, ext], axis=0)
-        elif arr.ndim >= 1 and arr.shape[0] == n_orig:
+        elif not key.startswith("mu_") and arr.ndim >= 1 and arr.shape[0] == n_orig:
             pad = np.zeros((n_add, *arr.shape[1:]), dtype=arr.dtype)
             out[key] = np.concatenate([arr, pad], axis=0)
         else:
@@ -684,10 +684,10 @@ def augment_card_centroids_npz(
     return out
 
 
-def link_inputs_cache(
+def prepare_inputs_cache(
     inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Link existing cache entries across build directories using absolute targets."""
+    """Seed a private output cache without giving its writers access to the input cache."""
     out_dir = out_dir_raw.expanduser().resolve()
     inputs_dir = inputs_dir_raw.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -695,51 +695,25 @@ def link_inputs_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     if inputs_dir != out_dir and (inputs_dir / "cache").is_dir():
         for src_cf in (inputs_dir / "cache").iterdir():
-            if not src_cf.exists():
+            if not src_cf.is_file():
                 continue
             dst_cf = cache_dir / src_cf.name
-            if dst_cf.is_symlink() and not dst_cf.exists():
-                dst_cf.unlink(missing_ok=True)
-            try:
-                dst_cf.symlink_to(src_cf.resolve())
-            except FileExistsError:
+            if dst_cf.exists() and not dst_cf.is_symlink():
                 continue
+            with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
+                tmp_cache = pathlib.Path(tmp_dir) / src_cf.name
+                shutil.copyfile(src_cf, tmp_cache)
+                tmp_cache.replace(dst_cf)
     return inputs_dir, out_dir, cache_dir
 
 
-def persist_card_centroids_npz(
-    out_dir: pathlib.Path,
-    inputs_dir: pathlib.Path,
-    c_npz_data: dict[str, np.ndarray],
-    canon_cids: list[int],
-    *,
-    cp_canon: np.ndarray,
-    cf_canon: np.ndarray,
-    ct_canon: np.ndarray,
-    ctext_canon: np.ndarray | None = None,
-    cohp_canon: np.ndarray | None = None,
-    cohf_canon: np.ndarray | None = None,
-    coht_canon: np.ndarray | None = None,
-) -> bool:
-    """Write the archive to a separate output or when an in-place build rescues communities."""
-    augmented_npz = augment_card_centroids_npz(
-        c_npz_data,
-        canon_cids,
-        cp_canon=cp_canon,
-        cf_canon=cf_canon,
-        ct_canon=ct_canon,
-        ctext_canon=ctext_canon,
-        cohp_canon=cohp_canon,
-        cohf_canon=cohf_canon,
-        coht_canon=coht_canon,
-    )
-    if out_dir == inputs_dir and len(augmented_npz["cids"]) == len(c_npz_data["cids"]):
-        return False
+def write_serving_card_centroids(out_dir: pathlib.Path, centroids: dict[str, np.ndarray]) -> None:
+    """Publish serving centroids while preserving the audit archive for later builds."""
+    target = out_dir / "card_centroids_serving.npz"
     with tempfile.TemporaryDirectory(dir=out_dir) as tmp_dir:
-        tmp_npz = pathlib.Path(tmp_dir) / "card_centroids.npz"
-        np.savez(tmp_npz, **augmented_npz)
-        tmp_npz.replace(out_dir / "card_centroids.npz")
-    return True
+        tmp_npz = pathlib.Path(tmp_dir) / target.name
+        np.savez(tmp_npz, **centroids)
+        tmp_npz.replace(target)
 
 
 def deep_pool_pids(
@@ -1042,7 +1016,7 @@ def main() -> None:
     args = ap.parse_args()
     raw_out = pathlib.Path(args.out)
     raw_in = pathlib.Path(args.inputs_dir) if args.inputs_dir else raw_out
-    inputs_dir, out_dir, cache_dir = link_inputs_cache(raw_in, raw_out)
+    inputs_dir, out_dir, cache_dir = prepare_inputs_cache(raw_in, raw_out)
 
     def resolve_input_file(filename: str) -> pathlib.Path:
         cand = out_dir / filename
@@ -1277,11 +1251,13 @@ def main() -> None:
 
     card_coh_map: dict[int, tuple[float, float]] = {}
     c_npz_data: dict[str, np.ndarray] = {}
-    cent_npz_path = resolve_input_file("card_centroids.npz")
+    cent_npz_path = inputs_dir / "card_centroids.npz"
+    if not cent_npz_path.exists():
+        cent_npz_path = out_dir / cent_npz_path.name
     if cent_npz_path.exists():
-        c_npz = np.load(cent_npz_path)
-        c_npz_data = {k: c_npz[k] for k in c_npz.files}
-        for ci, cp, ct in zip(c_npz["cids"].tolist(), c_npz["coh_posts"].tolist(), c_npz["coh_t1"].tolist()):
+        with np.load(cent_npz_path) as c_npz:
+            c_npz_data = {k: c_npz[k] for k in c_npz.files}
+        for ci, cp, ct in zip(c_npz_data["cids"], c_npz_data["coh_posts"], c_npz_data["coh_t1"]):
             card_coh_map[int(ci)] = (round(float(cp), 4), round(float(ct), 4))
 
     live_feed_by_did: dict[str, dict] = {}
@@ -2091,13 +2067,11 @@ def main() -> None:
         clean_lists_by_canon, _ = compute_clean_curated_lists_and_member_votes(
             parsed_topic_lists, final_pid_to_canon, collect_member_votes=False
         )
-        # Update in-memory coherence map for newly rescued boutique cards and persist complete card_centroids.npz
+        # Update the coherence map and export rescued rows for serving.
         for idx_c, c_can in enumerate(canon_cids):
             if int(c_can) not in card_coh_map:
                 card_coh_map[int(c_can)] = (round(float(Cohp_canon[idx_c]), 4), round(float(Coht_canon[idx_c]), 4))
-        persist_card_centroids_npz(
-            out_dir,
-            inputs_dir,
+        serving_centroids = augment_card_centroids_npz(
             c_npz_data,
             canon_cids,
             cp_canon=Cp_canon,
@@ -2110,6 +2084,7 @@ def main() -> None:
         )
     else:
         canon_cards = stage_a_cards
+        serving_centroids = c_npz_data
 
     # Write finalized non_organic_exclude_dids.txt and build medoid_by_did with final exclusions
     (out_dir / "non_organic_exclude_dids.txt").write_text(
@@ -3052,6 +3027,8 @@ def main() -> None:
         }
         (out_dir / "pool_candidates.json").write_text(json.dumps(pool_sidecar, separators=(",", ":")))
         print(f"[s17-build] pool_candidates.json: cards={len(pool_cards):,}, depth={args.pool_depth}", flush=True)
+    if serving_centroids:
+        write_serving_card_centroids(out_dir, serving_centroids)
     print(
         f"[s17-build] PASS: v0_cards={len(chosen_payload['cards']):,}, bytes={len(chosen_bytes):,}/{MAX_JSON_BYTES:,}, "
         f"rehomed={rehome_summary['rehomed_eligible_total']:,} (top25={rehome_summary['rehomed_in_top25']:,}), "

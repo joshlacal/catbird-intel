@@ -145,10 +145,7 @@ def test_augment_card_centroids_npz_preserves_all_arrays_and_survives_reload(tmp
     assert card_coh_map[1639] == (0.77, 0.64)
 
 
-def test_inplace_persist_centroids_and_relative_cache_symlinks(tmp_path: pathlib.Path, monkeypatch) -> None:
-    import numpy as np
-
-    # 1. Relative --inputs-dir and --out resolve cache symlinks cleanly and heal broken relative links
+def test_relative_inputs_seed_an_independent_cache(tmp_path: pathlib.Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     in_rel = pathlib.Path("rel_inputs")
     out_rel = pathlib.Path("rel_outputs")
@@ -159,15 +156,21 @@ def test_inplace_persist_centroids_and_relative_cache_symlinks(tmp_path: pathlib
     (out_rel / "cache/a_lists_sample.json").symlink_to(pathlib.Path("rel_inputs/cache/a_lists_sample.json"))
     assert not (out_rel / "cache/a_lists_sample.json").exists()
 
-    in_abs, out_abs, cache_abs = B.link_inputs_cache(in_rel, out_rel)
+    in_abs, out_abs, cache_abs = B.prepare_inputs_cache(in_rel, out_rel)
     assert in_abs.is_absolute() and out_abs.is_absolute()
-    linked = cache_abs / "a_lists_sample.json"
-    assert linked.is_symlink() and linked.exists()
-    assert linked.read_text() == '{"ok": true}'
-    # Rerunning is idempotent (no FileExistsError)
-    B.link_inputs_cache(in_rel, out_rel)
+    copied = cache_abs / "a_lists_sample.json"
+    assert copied.is_file() and not copied.is_symlink()
+    assert copied.read_text() == '{"ok": true}'
+    copied.write_text('{"recomputed": true}')
+    B.prepare_inputs_cache(in_rel, out_rel)
+    assert copied.read_text() == '{"recomputed": true}'
+    assert (in_rel / "cache/a_lists_sample.json").read_text() == '{"ok": true}'
 
-    # 2. In-place build (out_dir == inputs_dir) persists rescued centroids to card_centroids.npz
+
+def test_serving_export_keeps_in_place_audit_rows_stable(tmp_path: pathlib.Path) -> None:
+    import numpy as np
+
+    # A rerun of an in-place build starts with the original audit rows.
     inplace_dir = tmp_path / "inplace"
     inplace_dir.mkdir()
     rng = np.random.default_rng(7)
@@ -180,11 +183,10 @@ def test_inplace_persist_centroids_and_relative_cache_symlinks(tmp_path: pathlib
         "coh_posts": np.array([0.70], dtype=np.float32),
         "coh_t1": np.array([0.60], dtype=np.float32),
     }
-    np.savez(inplace_dir / "card_centroids.npz", **base_npz)
-
-    wrote = B.persist_card_centroids_npz(
-        inplace_dir,
-        inplace_dir,
+    audit_path = inplace_dir / "card_centroids.npz"
+    np.savez(audit_path, **base_npz)
+    audit_bytes = audit_path.read_bytes()
+    augmented = B.augment_card_centroids_npz(
         base_npz,
         [101, 4155],
         cp_canon=rng.standard_normal((2, 256)).astype(np.float32),
@@ -193,7 +195,50 @@ def test_inplace_persist_centroids_and_relative_cache_symlinks(tmp_path: pathlib
         cohp_canon=np.array([0.70, 0.82], dtype=np.float32),
         coht_canon=np.array([0.60, 0.68], dtype=np.float32),
     )
-    assert wrote is True
-    reloaded = np.load(inplace_dir / "card_centroids.npz")
-    assert reloaded["cids"].tolist() == [101, 4155]
-    assert reloaded["coh_posts"].shape == (2,)
+    B.write_serving_card_centroids(inplace_dir, augmented)
+    assert audit_path.read_bytes() == audit_bytes
+    with np.load(inplace_dir / "card_centroids_serving.npz") as reloaded:
+        assert reloaded["cids"].tolist() == [101, 4155]
+        assert reloaded["coh_posts"].shape == (2,)
+
+    B.write_serving_card_centroids(inplace_dir, base_npz)
+    assert audit_path.read_bytes() == audit_bytes
+    with np.load(inplace_dir / "card_centroids_serving.npz") as reloaded:
+        assert reloaded["cids"].tolist() == [101]
+
+
+def test_augmentation_does_not_extend_equal_width_global_vectors() -> None:
+    import numpy as np
+
+    source = {
+        "cids": np.arange(256, dtype=np.int32),
+        "mu_posts": np.arange(256, dtype=np.float32),
+        "cent_posts": np.zeros((256, 256), dtype=np.float32),
+    }
+    centroids = np.ones((1, 256), dtype=np.float32)
+    augmented = B.augment_card_centroids_npz(
+        source, [4155], cp_canon=centroids, cf_canon=centroids, ct_canon=centroids,
+    )
+    assert augmented["cent_posts"].shape == (257, 256)
+    np.testing.assert_array_equal(augmented["mu_posts"], source["mu_posts"])
+
+
+def test_serving_centroid_lookup_prefers_current_build(tmp_path: pathlib.Path, monkeypatch) -> None:
+    import build_intel_serving_v2 as serving
+
+    current = tmp_path / "current"
+    default = tmp_path / "default"
+    current.mkdir()
+    default.mkdir()
+    monkeypatch.setattr(serving, "S17_DIR", current)
+    monkeypatch.setattr(serving, "S17_SIGNALS_DIR", default)
+
+    default_export = default / "card_centroids_serving.npz"
+    default_export.touch()
+    assert serving.resolve_card_centroids_file() == default_export
+    legacy_current = current / "card_centroids.npz"
+    legacy_current.touch()
+    assert serving.resolve_card_centroids_file() == legacy_current
+    current_export = current / "card_centroids_serving.npz"
+    current_export.touch()
+    assert serving.resolve_card_centroids_file() == current_export

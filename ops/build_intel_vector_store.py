@@ -53,7 +53,11 @@ def build_store(lake: pathlib.Path, out_dir: pathlib.Path) -> dict:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cc = np.load(lake / "s17-picker-v1-20261030/card_centroids.npz")
+    centroid_dir = lake / "s17-picker-v1-20261030"
+    centroid_path = centroid_dir / "card_centroids_serving.npz"
+    if not centroid_path.is_file():
+        centroid_path = centroid_dir / "card_centroids.npz"
+    cc = np.load(centroid_path)
     cids = cc["cids"].astype(np.int32)
     cent_posts = cc["cent_posts"].astype(np.float32)
     cent_fused = cc["cent_fused"].astype(np.float32)

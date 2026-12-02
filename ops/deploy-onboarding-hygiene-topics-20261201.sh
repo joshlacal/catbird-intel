@@ -31,13 +31,14 @@ for f in "$BUNDLE_LOCAL" "$POOL_LOCAL"; do
 done
 
 SHORTSHA="${RELEASE_SHA:-$(cd "$REPO_ROOT" && (jj log -r 'agy/intel-hygiene-topics-20261201' --no-graph -T 'commit_id.short(8)' 2>/dev/null || jj log -r '@-' --no-graph -T 'commit_id.short(8)'))}"
-if [[ -z "$SHORTSHA" ]]; then
-  echo "unable to determine release short SHA" >&2
+if [[ ! "$SHORTSHA" =~ ^[0-9a-f]{8,40}$ ]]; then
+  echo "invalid release commit SHA" >&2
   exit 1
 fi
 
-REL_DIR="/home/josh/releases/intel-hygiene-topics-20261202-${SHORTSHA}"
-SERVING_DIR="/var/lib/catbird-intel/onboarding-20261202"
+RELEASE_ID="${SHORTSHA}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+REL_DIR="/home/josh/releases/intel-hygiene-topics-20261202-${RELEASE_ID}"
+SERVING_DIR="/var/lib/catbird-intel/onboarding-20261202-${RELEASE_ID}"
 BUNDLE_REMOTE="$SERVING_DIR/intel_serving_v2.candidate-20261201.json"
 POOL_REMOTE="$SERVING_DIR/intel_onboarding_pool_v1.candidate-20261201.json"
 SIGNALS_REMOTE="$SERVING_DIR/intel_onboarding_signals_v1.json"
@@ -51,7 +52,7 @@ if [[ "$APPLY" -eq 0 ]]; then
 fi
 
 # a. Stage immutable code release on netcup & install frozen dependencies
-ssh "$HOST" "mkdir -p '$REL_DIR/graph' '$SERVING_DIR'"
+ssh "$HOST" "mkdir '$REL_DIR' '$SERVING_DIR' && mkdir '$REL_DIR/graph'"
 rsync -az \
   "$REPO_ROOT/package.json" \
   "$REPO_ROOT/bun.lock" \
@@ -71,7 +72,7 @@ rsync -az --exclude='__pycache__' --exclude='*.pyc' \
 
 ssh "$HOST" "cd '$REL_DIR' && /home/josh/.bun/bin/bun install --frozen-lockfile && chmod +x ops/*.sh"
 
-# b. Upload candidate serving bundle & deep pool into /var/lib/catbird-intel/onboarding-20261202/
+# b. Upload candidate artifacts to this attempt's unselected serving directory.
 rsync -az "$BUNDLE_LOCAL" "$POOL_LOCAL" "$HOST:$SERVING_DIR/"
 ssh "$HOST" "chmod 644 '$BUNDLE_REMOTE' '$POOL_REMOTE'"
 

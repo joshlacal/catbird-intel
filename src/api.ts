@@ -12,7 +12,7 @@ import {
   type CalibrationSwipeAnswerInput,
   type CommunitySelectionInput,
 } from "./intel_catalog.ts";
-import { LiveOnboardingEngine, createPublicFollowsFetcher } from "./onboarding_live.ts";
+import { LIVE_ONBOARDING_DEFAULTS, LiveOnboardingEngine, createPublicFollowsFetcher } from "./onboarding_live.ts";
 import { FileAccountSignals } from "./onboarding_signals.ts";
 import { AuthenticationError, createServiceAuthenticator, type ServiceAuthenticator } from "./service_auth.ts";
 import { SERVING_CONTRACT_VERSION, InvalidRequest, parseControls, passesControls, controlReport,
@@ -1073,6 +1073,29 @@ function parseDidArray(value: unknown, fieldName: string, maxLen = 100): string[
     }
     return item;
   });
+}
+
+function parseOptionalQueriesInput(body: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  if (typeof body.q === "string" && body.q.trim().length > 0) {
+    if (body.q.length > 160) throw new InvalidRequest("q exceeds 160 characters");
+    out.push(body.q.trim());
+  }
+  for (const field of ["queries", "topics"] as const) {
+    const raw = body[field];
+    if (raw === undefined || raw === null) continue;
+    if (!Array.isArray(raw) || raw.length > 24) {
+      throw new InvalidRequest(`${field} must be an array of at most 24 strings`);
+    }
+    for (const item of raw) {
+      if (typeof item !== "string" || item.length > 160) {
+        throw new InvalidRequest(`Invalid query string in ${field}`);
+      }
+      const trimmed = item.trim();
+      if (trimmed.length > 0) out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 function parseSelectionsInput(value: unknown): CommunitySelectionInput[] {
@@ -2340,7 +2363,10 @@ export function createApiHandler(options: {
       if (postRoute) {
         const body = await bodyInput(request);
         if (engine && (body.selections !== undefined || body.allocation === undefined)) {
-          const selections = parseSelectionsInput(body.selections);
+          const queries = parseOptionalQueriesInput(body);
+          const selections = body.selections === undefined && queries.length > 0
+            ? []
+            : parseSelectionsInput(body.selections);
           const seedFollowDids = parseDidArray(body.seedFollowDids, "seedFollowDids", 100);
           if (path.endsWith(".getCalibrationSwipes")) {
             const maxSwipes = integer(body.maxSwipes, 5, 1, 12);
@@ -2364,9 +2390,10 @@ export function createApiHandler(options: {
                 pinnedDids: parseDidArray(body.pinnedDids, "pinnedDids", 200),
                 excludedDids: parseDidArray(body.excludedDids, "excludedDids", 500),
                 seedFollowDids,
+                queries,
               }, viewerRef));
             }
-            return json(engine.previewTimeline({ selections, swipes, controls, limit, unauthenticated }));
+            return json(engine.previewTimeline({ selections, swipes, controls, limit, queries, unauthenticated }));
           }
           if (live) {
             // No targetSize asks the live engine to size each scene itself; a number is the older
@@ -2376,7 +2403,7 @@ export function createApiHandler(options: {
             const pinnedDids = parseDidArray(body.pinnedDids, "pinnedDids", 200);
             const excludedDids = parseDidArray(body.excludedDids, "excludedDids", 500);
             return json(await live.solveBundle(
-              { selections, swipes, controls, targetSize, pinnedDids, excludedDids, seedFollowDids },
+              { selections, swipes, controls, targetSize, pinnedDids, excludedDids, seedFollowDids, queries },
               viewerRef,
             ));
           }
@@ -2392,6 +2419,7 @@ export function createApiHandler(options: {
               pinnedDids,
               excludedDids,
               seedFollowDids,
+              queries,
               unauthenticated,
             }),
           );
@@ -2482,8 +2510,8 @@ if (import.meta.main) {
       liveSignals,
       orderSalt: Number.isInteger(orderSalt) && orderSalt >= 0 ? orderSalt : 0,
       config: {
-        defaultLineup: lineupSize("INTEL_ONBOARDING_LINEUP_DEFAULT", 6),
-        boostedLineup: lineupSize("INTEL_ONBOARDING_LINEUP_BOOSTED", 12),
+        defaultLineup: lineupSize("INTEL_ONBOARDING_LINEUP_DEFAULT", LIVE_ONBOARDING_DEFAULTS.defaultLineup),
+        boostedLineup: lineupSize("INTEL_ONBOARDING_LINEUP_BOOSTED", LIVE_ONBOARDING_DEFAULTS.boostedLineup),
       },
     });
     console.log(`Live onboarding engine on: ${JSON.stringify(activeLiveOnboarding.describe())}`);

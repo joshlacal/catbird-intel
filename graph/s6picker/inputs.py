@@ -175,6 +175,26 @@ def all_list_names():
     return out
 
 
+def all_list_names_with_counts():
+    """community_list_names.tsv (all list halves) as [(name, k), ...] preserving independent owner counts."""
+    out = {}
+    for line in open(PATHS["list_names_all"]):
+        parts = line.rstrip("\n").split("\t")
+        if parts[0] == "community":
+            continue
+        pairs = []
+        for raw in parts[6].split("; "):
+            if not raw:
+                continue
+            m = re.match(r"^(.*) \((\d+)\)$", raw)
+            if m:
+                pairs.append((m.group(1), int(m.group(2))))
+            else:
+                pairs.append((raw, 1))
+        out[int(parts[0])] = pairs
+    return out
+
+
 def s5_card_packs(s5_dir):
     """S5's offer set: universe/card_packs.tsv (community, pack uri, share of members in the card, members).
 

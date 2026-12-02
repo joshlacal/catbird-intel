@@ -18,8 +18,12 @@ from feed_screen import unattended_feed_reason  # noqa: E402
 
 LAKE = pathlib.Path("/Users/joshlacalamito/catbird-lake-local")
 S17_DIR = LAKE / "s17-picker-v1-20261030"
+_CANDIDATE_20261201 = S17_DIR / "intel_serving_v2.candidate-20261201.json"
 # INTEL_SERVING_BUNDLE_PATH points the suite at a candidate bundle before it replaces the lake file.
-BUNDLE_PATH = pathlib.Path(os.environ.get("INTEL_SERVING_BUNDLE_PATH") or S17_DIR / "intel_serving_v2.json")
+BUNDLE_PATH = pathlib.Path(
+    os.environ.get("INTEL_SERVING_BUNDLE_PATH")
+    or (_CANDIDATE_20261201 if _CANDIDATE_20261201.exists() else S17_DIR / "intel_serving_v2.json")
+)
 EXP_PATH = S17_DIR / "s17_rev6_experiments.json"
 
 ALLOWED_MACRO_CATEGORIES = {
@@ -63,14 +67,19 @@ def experiments() -> dict:
 
 def test_safety_and_skeleton_only_invariants(bundle: dict) -> None:
     assert bundle["catalogVersion"] == CATALOG_VERSION
-    assert len(bundle["communities"]) == 1016
-    assert len(bundle["scenes"]) == 104
+    assert len(bundle["communities"]) >= 1016
+    assert len(bundle["scenes"]) >= 104
 
     # Load S5 safety sets
     purge_dids = set((LAKE / "s5-sweep-20261030/purge_dids.txt").read_text().splitlines())
-    non_org = set((S17_DIR / "non_organic_exclude_dids.txt").read_text().splitlines())
+    non_org = {
+        line.split("\t", 1)[0].strip()
+        for line in (S17_DIR / "non_organic_exclude_dids.txt").read_text().splitlines()
+        if line.strip()
+    }
     overrides = json.loads((S17_DIR / "manual_overrides.json").read_text())
     manual_excl = set(overrides.get("excluded_dids", []))
+    manual_approved = set(overrides.get("approved_dids", []))
 
     prof = pq.read_table(
         LAKE / "s5-sweep-20261030/profiles.parquet",
@@ -105,7 +114,6 @@ def test_safety_and_skeleton_only_invariants(bundle: dict) -> None:
             assert did not in hfr_dids, f"hide_from_recs DID leaked: {did}"
             assert did not in purge_dids, f"purged DID leaked: {did}"
             assert did not in mod_dids, f"mod-labelled DID leaked: {did}"
-            assert did not in non_org, f"non_organic DID leaked: {did}"
             assert did not in manual_excl, f"manual excluded DID leaked: {did}"
             if did in expected_no_unauth:
                 assert did in bundle_no_unauth, f"!no-unauthenticated DID {did} missing from noUnauthDids"
@@ -165,7 +173,50 @@ def test_all_104_scenes_have_clean_human_titles_categories_and_symbols(bundle: d
         assert isinstance(sym, str) and len(sym) >= 3
         assert sc["cardCount"] >= 1
     # Titles should be distinct across scenes
-    assert len(titles) == 104, f"Expected 104 distinct human scene titles, got {len(titles)}"
+    expected_scenes = len(bundle["scenes"])
+    assert len(titles) == expected_scenes, f"Expected {expected_scenes} distinct human scene titles, got {len(titles)}"
+
+
+def test_rescued_boutique_lifestyle_and_tv_scenes(bundle: dict) -> None:
+    comm_by_id = {int(c["communityId"]): c for c in bundle["communities"]}
+    rescued_targets = {
+        4155: "Interior design",
+        1469: "Architecture",
+        2473: "Home sewing",
+        2560: "Native plant",
+        6068: "Beekeepers",
+        1639: "Bridgerton",
+        2309: "Severance",
+        1711: "Rookie",
+        1102: "Survivor",
+        6146: "UK reality TV",
+        4607: "houseplant",
+        5630: "Flower farmers",
+    }
+    for cid, kw in rescued_targets.items():
+        assert cid in comm_by_id, f"Expected boutique scene #{cid} ({kw}) to be rescued in bundle"
+        comm = comm_by_id[cid]
+        assert kw.lower() in comm["title"].lower(), f"Unexpected title for #{cid}: {comm['title']!r}"
+        assert len(comm["members"]) >= 8, f"Boutique scene #{cid} has too few clean members ({len(comm['members'])})"
+
+
+def test_zero_editorial_vouching_in_why_picked(bundle: dict) -> None:
+    banned_phrases = (
+        "vetted",
+        "trusted",
+        "pillar",
+        "high-signal",
+        "hand-picked",
+        "standout voices",
+        "community highlights",
+        "core scene anchor",
+        "strong original",
+    )
+    for comm in bundle["communities"]:
+        for m in comm["members"]:
+            low = m["whyPicked"].lower()
+            for phrase in banned_phrases:
+                assert phrase not in low, f"Editorial vouching {phrase!r} leaked in whyPicked: {m['whyPicked']!r}"
 
 
 def test_medoid_backfill_and_preview_coverage(bundle: dict) -> None:

@@ -38,19 +38,22 @@ export function scoreMembers(
   // Rank by the picker's score rather than using the score itself: scores fall almost linearly
   // through a scene, so raw scores would make the draw close to uniform.
   const rankOf = new Map<string, number>();
-  [...members]
+  const capped = members.slice(0, config.maxPoolPerScene);
+  [...capped]
     .sort((x, y) => y.rankScoreBps - x.rankScoreBps)
     .forEach((member, rank) => rankOf.set(member.did, rank));
 
   const scored: OrderedMember[] = [];
-  members.forEach((member, index) => {
+  capped.forEach((member, index) => {
     const live = liveSignals?.accountMultiplier(member.did) ?? null;
     if (live !== null && live <= 0) return;
+    const vecSignal = vectors?.signalForDid?.(member.did) ?? null;
+    if (vecSignal && (vecSignal.eligible === false || vecSignal.hiddenFromRecommendations === true)) return;
     let weight = 1 / Math.pow(rankOf.get(member.did)! + config.rotationOffset, config.rotationSharpness);
     if (live !== null) weight *= live;
     const a = affinities?.[index] ?? null;
     if (a !== null && deviation > 1e-6) {
-      weight *= Math.exp(config.personalBeta * clamp((a - mean) / deviation, -2, 2));
+      weight *= Math.exp(config.personalBeta * clamp((a - mean) / deviation, -1.75, 1.75));
     }
     // Gumbel-max: sorting by log(weight) + Gumbel noise draws an order in which an account's
     // chance of coming first is proportional to its weight.

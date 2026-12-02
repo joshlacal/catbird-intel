@@ -16,41 +16,49 @@ import why_picked as W  # noqa: E402
 
 
 def test_anchor_why_states_only_measured_facts():
-    assert W.anchor_why(10, (46, 43)) == "Shares articles and links · ~10/wk"
-    assert W.anchor_why(10, (10, 5)) == "Shares articles and links · ~10/wk"  # half linked
-    assert W.anchor_why(10, (10, 4)) == "Core scene anchor · mostly original posts · ~10/wk"
-    assert W.anchor_why(3, (4, 4)) == "Core scene anchor · mostly original posts · ~3/wk"  # too few posts
-    assert W.anchor_why(3, None) == "Core scene anchor · mostly original posts · ~3/wk"
-    assert "strong" not in W.anchor_why(3, None)
+    assert W.anchor_why(10, (46, 43)) == "Frequently shares articles and links · ~10/wk"
+    assert W.anchor_why(10, (10, 5)) == "Frequently shares articles and links · ~10/wk"  # half linked
+    assert W.anchor_why(10, (10, 4)) == "Followed by members of this community · mostly original posts · ~10/wk"
+    assert W.anchor_why(3, (4, 4)) == "Followed by members of this community · mostly original posts · ~3/wk"  # too few posts
+    assert W.anchor_why(3, None) == "Followed by members of this community · mostly original posts · ~3/wk"
+    for banned in ("strong", "vetted", "trusted", "pillar", "high-signal", "hand-picked", "anchor"):
+        assert banned not in W.anchor_why(3, None).lower()
+        assert banned not in W.anchor_why(10, (10, 8)).lower()
 
 
 def test_classify_member_uses_link_stats():
     meta = {"lf": {"rp": 0.0, "ry": 0.05}, "img": 0.05, "ppd": 1.45}
     try:
         B.LINK_STATS.clear()
-        assert B.classify_member(meta, None, "did:plc:a")[5] == "Core scene anchor · mostly original posts · ~10/wk"
+        assert B.classify_member(meta, None, "did:plc:a")[5] == (
+            "Followed by members of this community · mostly original posts · ~10/wk"
+        )
         B.LINK_STATS["did:plc:a"] = (46, 43)
-        role, *_, why = B.classify_member(meta, None, "did:plc:a")
-        assert role == "anchor_creator" and why == "Shares articles and links · ~10/wk"
-        assert B.classify_member(meta, None, "did:plc:other")[5].startswith("Core scene anchor")
+        role, mode, *_, why = B.classify_member(meta, None, "did:plc:a")
+        assert role == "anchor_creator" and mode == "originals_only"
+        assert why == "Frequently shares articles and links · ~10/wk · Originals Only suggested"
+        assert B.classify_member(meta, None, "did:plc:other")[5].startswith("Followed by members of this community")
     finally:
         B.LINK_STATS.clear()
 
 
 def test_relabel_touches_only_anchor_labels():
     doc = {"communities": [{"members": [
-        {"did": "did:plc:feed", "role": "anchor_creator", "whyPicked": "Core scene anchor · strong original posts · ~10/wk"},
-        {"did": "did:plc:essay", "role": "anchor_creator", "whyPicked": "Core scene anchor · strong original posts · ~3/wk"},
+        {"did": "did:plc:feed", "role": "anchor_creator", "whyPicked": "Followed by members of this community · ~10/wk"},
+        {"did": "did:plc:essay", "role": "anchor_creator", "whyPicked": "Old label · ~3/wk"},
         {"did": "did:plc:cur", "role": "anchor_creator",
-         "whyPicked": "Core scene anchor · strong original posts · ~7/wk · Originals Only suggested"},
-        {"did": "did:plc:art", "role": "visual_maker", "whyPicked": "Visual maker · 80% media posts · ~23/wk"},
+         "whyPicked": "Old label · ~7/wk · Originals Only suggested"},
+        {"did": "did:plc:art", "role": "visual_maker", "whyPicked": "Posts original photos and media (80% media) · ~23/wk"},
     ]}]}
     stats = {"did:plc:feed": (46, 43), "did:plc:essay": (12, 1), "did:plc:art": (30, 30)}
     assert W.relabel(doc, stats) == {"anchors": 3, "linkSharers": 1, "changed": 3}
     whys = [m["whyPicked"] for m in doc["communities"][0]["members"]]
-    assert whys == ["Shares articles and links · ~10/wk", "Core scene anchor · mostly original posts · ~3/wk",
-                    "Core scene anchor · mostly original posts · ~7/wk · Originals Only suggested",
-                    "Visual maker · 80% media posts · ~23/wk"]
+    assert whys == [
+        "Frequently shares articles and links · ~10/wk",
+        "Followed by members of this community · mostly original posts · ~3/wk",
+        "Followed by members of this community · mostly original posts · ~7/wk · Originals Only suggested",
+        "Posts original photos and media (80% media) · ~23/wk",
+    ]
     assert W.relabel(doc, stats)["changed"] == 0  # idempotent
 
 
@@ -64,7 +72,7 @@ def test_signals_builder_writes_link_stats():
                  "--out", str(out), "--link-stats-out", str(stats)])
     assert rc == 0
     doc = json.loads(stats.read_text())
-    assert doc["accounts"][TL.FEED] == [12, 11] and doc["accounts"][TL.SHORT] == [9, 9]
+    assert doc["accounts"][TL.FEED] == [12, 11] and doc["accounts"][TL.SHORT] == [5, 5]
     assert W.load_link_stats(stats)[TL.FEED] == (12, 11)
 
 

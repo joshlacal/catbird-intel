@@ -46,8 +46,18 @@ BURST_MIN = FO.BURST_MIN            # >= 10 follows by one viewer within +-30 s 
 BURST_HALF_US = 30_000_000
 SAFE_SCORE_MAX = 0.45               # build_intel_serving_v2.py: politicalness/heat > 0.45 never sampled
 MIN_SAMPLE_TEXT = 20
-EVIDENCE_EXPECTED = 10.0            # default min_eligible = ceil(10 / g): ~10 expected removals
-STRONG_EXPECTED = 20.0              # "strong evidence" for the worst-accounts list
+EVIDENCE_EXPECTED = FO.EVIDENCE_EXPECTED  # 3.5 expected removals (~thousands of accounts scored, down from 10.0)
+STRONG_EXPECTED = 10.0              # "strong evidence" for the worst-accounts list
+REPLY_WALL_MIN_POSTS = 15           # >= 15 live posts with >= 82% replies (or <= 1 original) -> multiplier 0
+REPLY_WALL_MIN_SHARE = 0.82
+REPLY_WALL_MAX_ORIGS = 1
+REPOST_WALL_MIN_REPOSTS = 20        # >= 20 live reposts, <= 2 originals, and >= 82% repost share -> multiplier 0
+REPOST_WALL_MAX_ORIGS = 2
+REPOST_WALL_MIN_SHARE = 0.82
+FIREHOSE_DAMP_10_PPD = 10.0         # >= 10 posts/day -> multiplier *= 0.30
+FIREHOSE_MULT_10 = 0.30
+FIREHOSE_DAMP_20_PPD = 20.0         # >= 20 posts/day -> multiplier *= 0.12
+FIREHOSE_MULT_20 = 0.12
 TIERS = ((0, 1500, "<1500"), (1500, 20000, "1500-20k"), (20000, math.inf, ">=20k"))
 KEY_VID_BITS, KEY_REL_BITS = 23, 41
 
@@ -207,8 +217,8 @@ def scan_status(root: pathlib.Path, last: dt.date, pool_arr: pa.Array, npool: in
     return inactive, status
 
 
-POST_COLS = ["rkey", "rev", "is_deleted", "created_at", "reply_parent", "text", "image_count", "has_video",
-             "self_labels", "politicalness", "heat", "external_uri", "facet_links"]
+POST_COLS = ["rkey", "rev", "is_deleted", "created_at", "reply_parent", "quote_uri", "text", "image_count",
+             "has_video", "self_labels", "politicalness", "heat", "external_uri", "facet_links"]
 _TARGET_DID = r"^at://(?P<did>did:[^/]+)/"
 
 
@@ -216,6 +226,19 @@ def _targets(col, pool_arr: pa.Array) -> pa.Array:
     """Pool index of the account an at:// URI column points at (null when outside the pool)."""
     did = pc.struct_field(pc.extract_regex(pc.fill_null(col, ""), _TARGET_DID), [0])
     return pc.index_in(did, value_set=pool_arr)
+
+
+def _first_external_host(ext: str | None, facets: list[str] | None) -> str:
+    if ext and not ext.startswith("at://"):
+        h = LF.link_host(ext)
+        if h:
+            return h
+    for u in facets or ():
+        if u and not u.startswith("at://"):
+            h = LF.link_host(u)
+            if h:
+                return h
+    return ""
 
 
 def scan_posts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int):
@@ -226,9 +249,12 @@ def scan_posts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int):
     pairs = []
     for f in files:
         pf = pq.ParquetFile(f)
+        has_quote = "quote_uri" in pf.schema_arrow.names
+        post_cols = POST_COLS if has_quote else [c for c in POST_COLS if c != "quote_uri"]
+        head_cols = ["did", "reply_parent", "quote_uri"] if has_quote else ["did", "reply_parent"]
         for rg in range(pf.num_row_groups):
-            head = pf.read_row_group(rg, columns=["did", "reply_parent", "quote_uri"])
-            for col in ("reply_parent", "quote_uri"):
+            head = pf.read_row_group(rg, columns=head_cols)
+            for col in ("reply_parent", "quote_uri") if has_quote else ("reply_parent",):
                 tgt = _targets(head[col], pool_arr)
                 hit = pc.fill_null(pc.not_equal(pc.take(pool_arr, tgt), head["did"]), False)
                 if pc.any(hit).as_py():
@@ -241,14 +267,20 @@ def scan_posts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int):
             if len(sel) == 0:
                 continue
             raw += np.bincount(sel, minlength=npool)
-            t = pf.read_row_group(rg, columns=POST_COLS).filter(m)
+            t = pf.read_row_group(rg, columns=post_cols).filter(m)
             unsafe = pc.or_(
                 pc.or_(pc.fill_null(pc.greater(t["politicalness"], SAFE_SCORE_MAX), False),
                        pc.fill_null(pc.greater(t["heat"], SAFE_SCORE_MAX), False)),
                 pc.greater(pc.fill_null(pc.list_value_length(t["self_labels"]), 0), 0))
             media = pc.or_(pc.greater(pc.fill_null(t["image_count"], 0), 0),
                            pc.equal(pc.fill_null(t["has_video"], 0), 1))
-            hosts = [LF.link_host(e or (fl[0] if fl else ""))
+            non_reply = pc.equal(pc.fill_null(t["reply_parent"], ""), "")
+            non_quote = (
+                pc.equal(pc.fill_null(t["quote_uri"], ""), "")
+                if has_quote
+                else pa.array(np.ones(len(t), bool))
+            )
+            hosts = [_first_external_host(e, fl)
                      for e, fl in zip(t["external_uri"].to_pylist(), t["facet_links"].to_pylist())]
             parts.append(pa.table({
                 "pidx": pa.array(sel.astype(np.int32)),
@@ -256,7 +288,8 @@ def scan_posts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int):
                 "rev": t["rev"],
                 "del": t["is_deleted"],
                 "created_us": pa.array(ts_us(t["created_at"])),
-                "orig": pc.equal(pc.fill_null(t["reply_parent"], ""), ""),
+                "orig": pc.and_(non_reply, non_quote),
+                "reply": pc.invert(non_reply),
                 "tlen": pc.utf8_length(pc.fill_null(t["text"], "")),
                 "media": media,
                 "safe": pc.invert(unsafe),
@@ -265,6 +298,57 @@ def scan_posts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int):
     keys = np.unique(np.concatenate(pairs)) if pairs else np.zeros(0, np.int64)
     responders = np.bincount((keys >> 32).astype(np.int64), minlength=npool)
     return raw, parts, responders
+
+
+def _is_repost_kind(col) -> pa.Array | pa.ChunkedArray:
+    """ClickHouse Parquet exports Enum8('like'=1,'repost'=2) as binary b'repost'; synthetic tests may pass string/int."""
+    typ = col.type
+    if pa.types.is_dictionary(typ):
+        typ = typ.value_type
+    if pa.types.is_integer(typ):
+        return pc.fill_null(pc.equal(col, 2), False)
+    return pc.fill_null(pc.equal(pc.cast(col, pa.string()), "repost"), False)
+
+
+def scan_reposts(files: list[pathlib.Path], pool_arr: pa.Array, npool: int, ws: int, ref: int) -> np.ndarray:
+    """Count live reposts per pool account across optional engagements.parquet files in the activity window."""
+    if not files:
+        return np.zeros(npool, np.int64)
+    parts = []
+    for f in files:
+        pf = pq.ParquetFile(f)
+        for rg in range(pf.num_row_groups):
+            head = pf.read_row_group(rg, columns=["did", "kind"])
+            is_rp = _is_repost_kind(head["kind"])
+            if not pc.any(is_rp).as_py():
+                continue
+            pidx = pc.index_in(head["did"], value_set=pool_arr)
+            m = pc.and_(pc.is_valid(pidx), is_rp)
+            if not pc.any(m).as_py():
+                continue
+            sel = pidx.filter(m).to_numpy()
+            t = pf.read_row_group(rg, columns=["rkey", "rev", "is_deleted", "indexed_at"]).filter(m)
+            idx_us = ts_us(t["indexed_at"])
+            us, ok = tid_us(t["rkey"], idx_us)
+            created_us = np.where(ok, us, idx_us)
+            parts.append(pa.table({
+                "pidx": pa.array(sel.astype(np.int32)),
+                "rkey": t["rkey"],
+                "rev": t["rev"],
+                "del": t["is_deleted"],
+                "created_us": pa.array(created_us),
+            }))
+    if not parts:
+        return np.zeros(npool, np.int64)
+    t = pa.concat_tables(parts).sort_by([("pidx", "ascending"), ("rkey", "ascending"), ("rev", "descending")])
+    p = t["pidx"].to_numpy()
+    rk = np.asarray(t["rkey"].to_pylist(), dtype=object)
+    keep = first_of_runs(p, rk)
+    t = t.filter(pa.array(keep))
+    p = p[keep]
+    cu = t["created_us"].to_numpy()
+    live = (t["del"].to_numpy() == 0) & (cu >= ws - DAY_US) & (cu < ref + DAY_US)
+    return np.bincount(p[live], minlength=npool)
 
 
 def count_rows(files: list[pathlib.Path], pool_arr: pa.Array, npool: int) -> np.ndarray:
@@ -332,15 +416,7 @@ def scan_follows(files: list[pathlib.Path], pool_arr: pa.Array, w0: int, w1: int
 # ---------------------------------------------------------------- kept-follow scoring
 
 def estimate_k(cnt: np.ndarray, rem: np.ndarray) -> tuple[float, float | None]:
-    s = FO.score(cnt, rem, 1.0)
-    g, e, o = s["g"], s["e"], s["o"]
-    m = e >= 1
-    if g <= 0 or m.sum() < 10:
-        return float(FO.DEFAULT_K), None
-    var = float((((o[m] - e[m]) ** 2) - o[m]).sum() / (e[m] ** 2).sum())
-    if var <= 0:
-        return float(FO.DEFAULT_K), var
-    return (1.0 / var) / g, var
+    return FO.estimate_k(cnt, rem)
 
 
 def matrix(pidx, bucket, removed, mask, npool, nb):
@@ -463,7 +539,7 @@ def kept_follow(fo: dict, npool: int, nb: int, w0: int, ref: int, removal_days: 
 def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, activity_days: int = 14,
           follow_from: str = "2026-10-19", follow_to: str = "2026-11-07", removal_days: int = 14,
           k: float | None = None, min_eligible: int | None = None, viewer_day_cap: int = 3,
-          max_dormant_share: float = 0.25, max_link_feed_share: float = 0.05, sanity_n: int = 15,
+          max_dormant_share: float = 0.25, max_link_feed_share: float = 0.15, sanity_n: int = 15,
           allow_missing: bool = False) -> dict:
     t0 = time.time()
     last = dt.date.fromisoformat(as_of)
@@ -482,6 +558,8 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
 
     act_days = days(last - dt.timedelta(days=activity_days - 1), last)
     post_files = [export_root / d.isoformat() / "posts.parquet" for d in act_days]
+    eng_files = [export_root / d.isoformat() / "engagements.parquet" for d in act_days
+                 if (export_root / d.isoformat() / "engagements.parquet").exists()]
     fol_files = [export_root / d.isoformat() / "follows.parquet" for d in days(f0, last)]
     missing = [str(p) for p in post_files + fol_files if not p.exists()]
     rep["missingFiles"] = missing
@@ -498,10 +576,12 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
     rep["status"] = {"inactive": int(inactive.sum()), "byStatus": dict(sorted(st_counts.items()))}
     t_status = time.time()
 
-    # (b) activity + (c) sample post
+    # (b) activity + (c) sample post + optional reposts scan
     raw14, parts, responders14 = scan_posts(post_files, pool_arr, npool)
+    reposts14 = scan_reposts(eng_files, pool_arr, npool, ws, ref)
     posts14 = np.zeros(npool, np.int64)
     orig14 = np.zeros(npool, np.int64)
+    replies14 = np.zeros(npool, np.int64)
     linked14 = np.zeros(npool, np.int64)
     top_domain14 = np.zeros(npool, np.int64)
     top_host: list[str] = [""] * npool
@@ -517,8 +597,10 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
         cu = t["created_us"].to_numpy()
         live = (t["del"].to_numpy() == 0) & (cu >= ws - DAY_US) & (cu < ref + DAY_US)
         orig = t["orig"].to_numpy(zero_copy_only=False)
+        reply = t["reply"].to_numpy(zero_copy_only=False)
         posts14 = np.bincount(p[live], minlength=npool)
         orig14 = np.bincount(p[live & orig], minlength=npool)
+        replies14 = np.bincount(p[live & reply], minlength=npool)
         np.maximum.at(last_us, p[live], np.minimum(cu[live], ref))
         host = np.asarray(t["host"].to_pylist(), dtype=object)
         li = np.nonzero(live & orig & (host != ""))[0]
@@ -543,6 +625,37 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
             for i, r in zip(p[ci][firsts], rks[firsts]):
                 sample[int(i)] = f"at://{dids[i]}/app.bsky.feed.post/{r}"
     dormant = posts14 == 0
+    zero_orig = ~inactive & ~dormant & (orig14 == 0)
+    reply_wall = ~inactive & (posts14 >= REPLY_WALL_MIN_POSTS) & (
+        (replies14 >= REPLY_WALL_MIN_SHARE * posts14) | (orig14 <= REPLY_WALL_MAX_ORIGS)
+    )
+    if eng_files:
+        repost_wall = (
+            ~inactive
+            & (reposts14 >= REPOST_WALL_MIN_REPOSTS)
+            & (orig14 <= REPOST_WALL_MAX_ORIGS)
+            & (reposts14 >= REPOST_WALL_MIN_SHARE * np.maximum(posts14 + reposts14, 1))
+        )
+    else:
+        pool_rp_bps = np.array([int(r.get("repostShareBps") or 0) for r in rows], dtype=np.int64)
+        pool_est_rp = np.array(
+            [float(r.get("estimatedPostsPerWeek") or 0) * (max(len(post_files), 1) / 7.0)
+             * (float(r.get("repostShareBps") or 0) / 10000.0) for r in rows],
+            dtype=np.float64,
+        )
+        repost_wall = (
+            ~inactive
+            & (pool_rp_bps >= int(round(REPOST_WALL_MIN_SHARE * 10000)))
+            & (pool_est_rp >= REPOST_WALL_MIN_REPOSTS)
+            & (orig14 <= REPOST_WALL_MAX_ORIGS)
+        )
+    window_days = float(max(len(post_files), 1))
+    cadence_ppd = (posts14 + reposts14) / window_days
+    cadence_mult = np.where(
+        cadence_ppd >= FIREHOSE_DAMP_20_PPD,
+        FIREHOSE_MULT_20,
+        np.where(cadence_ppd >= FIREHOSE_DAMP_10_PPD, FIREHOSE_MULT_10, 1.0),
+    )
     t_posts = time.time()
 
     def dist(mask):
@@ -557,7 +670,12 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
         return out
 
     rep["activity"] = {"windowStart": iso(ws), "postDays": [d.isoformat() for d in act_days],
-                       "dormant": dist(dormant), "inactiveAndDormant": int((inactive & dormant).sum()),
+                       "engagementDays": [f.parent.name for f in eng_files],
+                       "dormant": dist(dormant), "zeroOriginals": int(zero_orig.sum()),
+                       "replyWall": int(reply_wall.sum()), "repostWall": int(repost_wall.sum()),
+                       "firehose10Plus": int((~inactive & (cadence_ppd >= FIREHOSE_DAMP_10_PPD)).sum()),
+                       "firehose20Plus": int((~inactive & (cadence_ppd >= FIREHOSE_DAMP_20_PPD)).sum()),
+                       "inactiveAndDormant": int((inactive & dormant).sum()),
                        "dormantWithRawRows": int((dormant & (raw14 > 0)).sum()),
                        "posts14Pct": {q: int(np.percentile(posts14, q)) for q in (10, 25, 50, 75, 90)} if npool else None,
                        "spearmanPosts14VsPoolEstimatedPPW": spearman(
@@ -579,12 +697,13 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
         rep["stopped"] = f"dormant share {share:.4f} > {max_dormant_share}"
         return {"code": 3, "report": rep, "signals": None, "detail": None, "error": rep["stopped"]}
 
-    # link-feed gate: own posts mostly link to one site and almost nobody replies to or quotes them
-    link_feed = LF.link_feed_mask(orig14, linked14, top_domain14, responders14) & ~inactive & ~dormant
+    # link-feed gate: single-site OR multi-domain/shortener link dumps that almost nobody replies to or quotes
+    link_feed = LF.link_feed_mask(orig14, linked14, top_domain14, responders14, top_host) & ~inactive & ~dormant & ~zero_orig
     judged = orig14 >= LF.MIN_TOP_LEVEL
     rep["linkFeed"] = {
         "reason": LF.REASON,
         "thresholds": {"minTopLevel": LF.MIN_TOP_LEVEL, "minLinkShare": LF.MIN_LINK_SHARE,
+                       "minSingleDomainLinkShare": LF.MIN_SINGLE_DOMAIN_LINK_SHARE,
                        "minTopDomainShare": LF.MIN_TOP_DOMAIN_SHARE,
                        "maxRespondersPerPost": LF.MAX_RESPONDERS_PER_POST},
         "flagged": dist(link_feed),
@@ -608,7 +727,7 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
         us, ok = tid_us(pa.array([u.rsplit("/", 1)[-1]]))
         return (ref - int(us[0])) / DAY_US if ok[0] else None
 
-    gated = inactive | dormant | link_feed
+    gated = inactive | dormant | zero_orig | reply_wall | repost_wall | link_feed
     differs = [i for i in range(npool) if not gated[i] and sample[i] and sample[i] != rows[i].get("samplePostUri")]
     new_age = [a for a in (uri_age_days(sample[i]) for i in differs) if a is not None]
     old_age = [a for a in (uri_age_days(rows[i].get("samplePostUri")) for i in differs) if a is not None]
@@ -637,7 +756,7 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
             ent["multiplier"] = 0.0
             mult_out[i] = 0.0
         else:
-            m = round(float(kf["mult"][i]), 4)
+            m = round(float(kf["mult"][i] * cadence_mult[i]), 4)
             mult_out[i] = m
             if m != 1.0:
                 ent["multiplier"] = m
@@ -646,14 +765,20 @@ def build(export_root: pathlib.Path, pool_path: pathlib.Path, as_of: str, *, act
         if ent:
             accounts[did] = ent
     rep["output"] = {"accounts": len(accounts), "multiplierZero": int(gated.sum()),
+                     "zeroOriginalsZero": int(zero_orig.sum()),
+                     "replyWallZero": int(reply_wall.sum()),
+                     "repostWallZero": int(repost_wall.sum()),
                      "linkFeedZero": int(link_feed.sum()),
-                     "multiplierKeep": int(((mult_out != 1.0) & ~gated).sum()),
+                     "firehoseDamped": int(((cadence_mult < 1.0) & ~gated).sum()),
+                     "multiplierKeep": int(((kf["mult"] != 1.0) & ~gated).sum()),
                      "samplePostUri": int(sum(1 for e in accounts.values() if "samplePostUri" in e))}
     rep["seconds"] = {"status": round(t_status - t0, 1), "posts": round(t_posts - t_status, 1),
                       "follows": round(t_follows - t_posts, 1), "total": round(time.time() - t0, 1)}
     signals = {"signalsVersion": VERSION, "generatedAt": iso(ref), "accounts": accounts}
-    detail = {"dids": dids, "posts14": posts14, "originals14": orig14, "lastPostUs": last_us, "raw14": raw14,
-              "inactive": inactive, "dormant": dormant, "linkFeed": link_feed, "linked14": linked14,
+    detail = {"dids": dids, "posts14": posts14, "originals14": orig14, "replies14": replies14, "reposts14": reposts14,
+              "cadencePpd": cadence_ppd, "cadenceMult": cadence_mult, "lastPostUs": last_us, "raw14": raw14,
+              "inactive": inactive, "dormant": dormant, "zeroOriginals": zero_orig, "replyWall": reply_wall,
+              "repostWall": repost_wall, "linkFeed": link_feed, "linked14": linked14,
               "topDomain14": top_domain14, "responders14": responders14, "sample": sample, "n": kf["n"], "o": kf["o"], "mult": mult_out}
     return {"code": 0, "report": rep, "signals": signals, "detail": detail, "error": None}
 
@@ -681,12 +806,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--follow-to", default="2026-11-07")
     ap.add_argument("--removal-days", type=int, default=14)
     ap.add_argument("--k", type=float, default=None, help="default: method of moments")
-    ap.add_argument("--min-eligible", type=int, default=None, help="default: ceil(10 / g)")
+    ap.add_argument("--min-eligible", type=int, default=None, help="default: ceil(3.5 / g)")
     ap.add_argument("--viewer-day-cap", type=int, default=3, help="max removals per viewer per day; 0 = off")
     ap.add_argument("--max-dormant-share", type=float, default=0.25)
     ap.add_argument("--link-stats-out", type=pathlib.Path, default=None,
                     help="also write {did: [own posts, linked own posts]} for the window (why_picked.py input)")
-    ap.add_argument("--max-link-feed-share", type=float, default=0.05,
+    ap.add_argument("--max-link-feed-share", type=float, default=0.15,
                     help="stop without writing when a larger share of the pool looks like link feeds")
     ap.add_argument("--sanity-n", type=int, default=15)
     ap.add_argument("--allow-missing", action="store_true")

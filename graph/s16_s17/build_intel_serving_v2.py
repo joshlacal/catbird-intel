@@ -329,17 +329,10 @@ def classify_member(
     else:
         role = "anchor_creator"
 
-    anchor_text = why_picked.anchor_why(est_ppw, LINK_STATS.get(did)) if role == "anchor_creator" else ""
-    mode = (
-        "originals_only"
-        if (
-            repost_bps >= 4500
-            or role == "scene_curator"
-            or est_ppw >= 42
-            or "articles and links" in anchor_text.lower()
-        )
-        else "follow_all"
-    )
+    # Keep unconditional stored `recommendedMode` strictly for genuine >=45%-repost accounts;
+    # pace-dependent (<45% repost) cadence, curator, and link-share filtering lives in
+    # `shouldRecommendOriginalsOnlyForMember(member, pace)` so `pace == "lively"` preserves `follow_all`.
+    mode = "originals_only" if repost_bps >= 4500 else "follow_all"
 
     # Plain, factual explanations stating only measured public signals (never editorial vouching)
     if role == "visual_maker":
@@ -353,7 +346,7 @@ def classify_member(
     elif role == "conversationalist":
         why = f"Active in community replies · ~{est_ppw}/wk"
     else:
-        why = anchor_text
+        why = why_picked.anchor_why(est_ppw, LINK_STATS.get(did))
 
     if mode == "originals_only" and "Originals Only" not in why:
         why = f"{why} · Originals Only suggested"

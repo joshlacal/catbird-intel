@@ -26,7 +26,7 @@ def test_anchor_why_states_only_measured_facts():
         assert banned not in W.anchor_why(10, (10, 8)).lower()
 
 
-def test_classify_member_uses_link_stats():
+def test_classify_member_uses_link_stats_and_keeps_unconditional_mode_repost_only():
     meta = {"lf": {"rp": 0.0, "ry": 0.05}, "img": 0.05, "ppd": 1.45}
     try:
         B.LINK_STATS.clear()
@@ -35,9 +35,23 @@ def test_classify_member_uses_link_stats():
         )
         B.LINK_STATS["did:plc:a"] = (46, 43)
         role, mode, *_, why = B.classify_member(meta, None, "did:plc:a")
-        assert role == "anchor_creator" and mode == "originals_only"
-        assert why == "Frequently shares articles and links · ~10/wk · Originals Only suggested"
+        # Link-heavy anchor with <45% reposts keeps unconditional recommendedMode == "follow_all"
+        # so pace="lively" can exempt it while calm/balanced apply originals_only at serve time.
+        assert role == "anchor_creator" and mode == "follow_all"
+        assert why == "Frequently shares articles and links · ~10/wk"
         assert B.classify_member(meta, None, "did:plc:other")[5].startswith("Followed by members of this community")
+
+        # High-cadence (<45% repost) and <45%-repost scene_curator also stay "follow_all" in stored mode,
+        # while genuine >=45%-repost accounts get unconditional "originals_only".
+        hi_cadence = {"lf": {"rp": 0.10, "ry": 0.05}, "img": 0.50, "ppd": 7.0}
+        assert B.classify_member(hi_cadence, None, "did:plc:fast")[1] == "follow_all"
+        curator_low_rp = {"lf": {"rp": 0.25, "ry": 0.05}, "img": 0.05, "ppd": 2.0}
+        assert B.classify_member(curator_low_rp, {"curator_boost": 600.0}, "did:plc:curlow")[0:2] == (
+            "scene_curator",
+            "follow_all",
+        )
+        heavy_reposter = {"lf": {"rp": 0.55, "ry": 0.05}, "img": 0.05, "ppd": 2.0}
+        assert B.classify_member(heavy_reposter, None, "did:plc:heavy")[1] == "originals_only"
     finally:
         B.LINK_STATS.clear()
 

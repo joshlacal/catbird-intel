@@ -623,6 +623,66 @@ def trimmed_unit_centroid(mat: np.ndarray, trim_q: float = 0.15) -> tuple[np.nda
     return c1.astype(np.float32), float(sims1.mean())
 
 
+def augment_card_centroids_npz(
+    c_npz_data: dict[str, np.ndarray],
+    canon_cids: list[int],
+    *,
+    cp_canon: np.ndarray,
+    cf_canon: np.ndarray,
+    ct_canon: np.ndarray,
+    ctext_canon: np.ndarray | None = None,
+    cohp_canon: np.ndarray | None = None,
+    cohf_canon: np.ndarray | None = None,
+    coht_canon: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Extend a loaded `card_centroids.npz` dict with newly rescued canonical communities while
+    preserving every existing archive array (`coh_posts`, `coh_t1`, `coh_fused`, `cent_text_posts`,
+    `mu_text_posts`, etc.) so downstream tools and reruns never lose fields or shapes."""
+    orig_cids = c_npz_data["cids"].astype(np.int32)
+    n_orig = int(orig_cids.shape[0])
+    seen = set(orig_cids.tolist())
+    added_indices: list[int] = []
+    added_cids: list[int] = []
+    for idx_c, c_can in enumerate(canon_cids):
+        if int(c_can) not in seen:
+            seen.add(int(c_can))
+            added_indices.append(idx_c)
+            added_cids.append(int(c_can))
+
+    if not added_indices:
+        return {k: np.array(v, copy=True) for k, v in c_npz_data.items()}
+
+    idx_arr = np.asarray(added_indices, dtype=np.int64)
+    n_add = len(added_indices)
+    ctext_src = ctext_canon if ctext_canon is not None else cp_canon
+    cohp_src = cohp_canon if cohp_canon is not None else np.full(len(canon_cids), 0.65, dtype=np.float32)
+    cohf_src = cohf_canon if cohf_canon is not None else cohp_src
+    coht_src = coht_canon if coht_canon is not None else np.full(len(canon_cids), 0.65, dtype=np.float32)
+
+    known_ext: dict[str, np.ndarray] = {
+        "cids": np.asarray(added_cids, dtype=orig_cids.dtype),
+        "cent_posts": cp_canon[idx_arr],
+        "cent_fused": cf_canon[idx_arr],
+        "cent_t1": ct_canon[idx_arr],
+        "cent_text_posts": ctext_src[idx_arr],
+        "coh_posts": cohp_src[idx_arr],
+        "coh_fused": cohf_src[idx_arr],
+        "coh_t1": coht_src[idx_arr],
+    }
+
+    out: dict[str, np.ndarray] = {}
+    for key, arr in c_npz_data.items():
+        if key in known_ext and arr.ndim >= 1 and arr.shape[0] == n_orig:
+            ext = known_ext[key].astype(arr.dtype, copy=False)
+            out[key] = np.concatenate([arr, ext], axis=0)
+        elif arr.ndim >= 1 and arr.shape[0] == n_orig:
+            pad = np.zeros((n_add, *arr.shape[1:]), dtype=arr.dtype)
+            out[key] = np.concatenate([arr, pad], axis=0)
+        else:
+            out[key] = np.array(arr, copy=True)
+    return out
+
+
 def deep_pool_pids(
     eff_sorted_pids: list[int],
     card_cands: list[int],
@@ -1580,6 +1640,20 @@ def main() -> None:
         sub_counts = p_npz["mm_counts"][sub_mask].astype(np.int32)
         mm_fused_raw = l2_norm_mat(p_npz["mm_fused"][sub_mask].astype(np.float32))
         mm_posts_raw = l2_norm_mat(p_npz["mm_posts"][sub_mask].astype(np.float32))
+        has_text_posts = ("text_pids" in p_npz.files) and ("text_posts" in p_npz.files) and ("mu_text_posts" in c_npz_data)
+        if has_text_posts:
+            tp_pids_all = p_npz["text_pids"].astype(np.int64)
+            tp_mask = s13_elig[tp_pids_all]
+            tp_pids = tp_pids_all[tp_mask]
+            tp_counts = p_npz["text_counts"][tp_mask].astype(np.int32)
+            tp_raw = l2_norm_mat(p_npz["text_posts"][tp_mask].astype(np.float32))
+            tp_c = l2_norm_mat(tp_raw - c_npz_data["mu_text_posts"].astype(np.float32)[None, :]).astype(np.float32)
+            pid_to_tp = {int(p): idx for idx, p in enumerate(tp_pids.tolist())}
+            del tp_raw
+        else:
+            tp_c = None
+            tp_counts = None
+            pid_to_tp = {}
         del p_npz
 
         mu_fused_g = c_npz_data["mu_fused"].astype(np.float32)
@@ -1612,10 +1686,22 @@ def main() -> None:
         canon_idx_map = {c: idx for idx, c in enumerate(canon_cids)}
         n_can = len(canon_cids)
 
-        def build_canon_centroids(cards_list: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            cp = np.zeros((len(cards_list), 256), dtype=np.float32)
-            cf_m = np.zeros((len(cards_list), 256), dtype=np.float32)
-            ct = np.zeros((len(cards_list), 256), dtype=np.float32)
+        cent_text_all = c_npz_data["cent_text_posts"].astype(np.float32) if "cent_text_posts" in c_npz_data else cent_posts_all
+        coh_posts_all = c_npz_data["coh_posts"].astype(np.float32) if "coh_posts" in c_npz_data else None
+        coh_fused_all = c_npz_data["coh_fused"].astype(np.float32) if "coh_fused" in c_npz_data else None
+        coh_t1_all = c_npz_data["coh_t1"].astype(np.float32) if "coh_t1" in c_npz_data else None
+
+        def build_canon_centroids(
+            cards_list: list[dict],
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            n_cards = len(cards_list)
+            cp = np.zeros((n_cards, 256), dtype=np.float32)
+            cf_m = np.zeros((n_cards, 256), dtype=np.float32)
+            ct = np.zeros((n_cards, 256), dtype=np.float32)
+            ctext = np.zeros((n_cards, 256), dtype=np.float32)
+            cohp = np.full(n_cards, 0.65, dtype=np.float32)
+            cohf = np.full(n_cards, 0.65, dtype=np.float32)
+            coht = np.full(n_cards, 0.65, dtype=np.float32)
             for idx_c, cd_item in enumerate(cards_list):
                 c_id = cd_item["community"]
                 r_idxs = [
@@ -1624,17 +1710,36 @@ def main() -> None:
                     if p in pid_to_sub and int(sub_counts[pid_to_sub[p]]) >= 3
                 ]
                 if len(r_idxs) >= 5:
-                    cp[idx_c], _ = trimmed_unit_centroid(mm_posts_c[r_idxs])
-                    cf_m[idx_c], _ = trimmed_unit_centroid(mm_fused_c[r_idxs])
-                    ct[idx_c], _ = trimmed_unit_centroid(t1_c[r_idxs])
+                    cp[idx_c], cohp[idx_c] = trimmed_unit_centroid(mm_posts_c[r_idxs])
+                    cf_m[idx_c], cohf[idx_c] = trimmed_unit_centroid(mm_fused_c[r_idxs])
+                    ct[idx_c], coht[idx_c] = trimmed_unit_centroid(t1_c[r_idxs])
+                    if tp_c is not None and tp_counts is not None:
+                        tp_idxs = [
+                            pid_to_tp[p]
+                            for p in cd_item["native_elig_pids"]
+                            if p in pid_to_tp and int(tp_counts[pid_to_tp[p]]) >= 3
+                        ]
+                        if len(tp_idxs) >= 5:
+                            ctext[idx_c], _ = trimmed_unit_centroid(tp_c[tp_idxs])
+                        else:
+                            ctext[idx_c] = cp[idx_c]
+                    else:
+                        ctext[idx_c] = cp[idx_c]
                 elif c_id in cid_to_cidx:
                     gi = cid_to_cidx[c_id]
                     cp[idx_c] = cent_posts_all[gi]
                     cf_m[idx_c] = cent_fused_all[gi]
                     ct[idx_c] = cent_t1_all[gi]
-            return cp, cf_m, ct
+                    ctext[idx_c] = cent_text_all[gi]
+                    if coh_posts_all is not None:
+                        cohp[idx_c] = coh_posts_all[gi]
+                    if coh_fused_all is not None:
+                        cohf[idx_c] = coh_fused_all[gi]
+                    if coh_t1_all is not None:
+                        coht[idx_c] = coh_t1_all[gi]
+            return cp, cf_m, ct, ctext, cohp, cohf, coht
 
-        Cp_canon, Cf_canon, Ct_canon = build_canon_centroids(canon_cards)
+        Cp_canon, Cf_canon, Ct_canon, Ctext_canon, Cohp_canon, Cohf_canon, Coht_canon = build_canon_centroids(canon_cards)
 
         # Pass-2 Native Interloper Check against canonical centroids (2 iterations so post-trim drift cannot leave <0.14)
         all_cids_arr = c_npz_data["cids"].astype(np.int32)
@@ -1670,7 +1775,7 @@ def main() -> None:
                 cd_item["native_elig_pids"] = kept_p
             if not any_evicted:
                 break
-            Cp_canon, Cf_canon, Ct_canon = build_canon_centroids(canon_cards)
+            Cp_canon, Cf_canon, Ct_canon, Ctext_canon, Cohp_canon, Cohf_canon, Coht_canon = build_canon_centroids(canon_cards)
 
         native_pid_to_canon: dict[int, int] = {}
         for cd_item in canon_cards:
@@ -1934,30 +2039,23 @@ def main() -> None:
         clean_lists_by_canon, _ = compute_clean_curated_lists_and_member_votes(
             parsed_topic_lists, final_pid_to_canon, collect_member_votes=False
         )
-        # Persist augmented card_centroids.npz in out_dir so rescued boutique cards have real 256d vectors
+        # Update in-memory coherence map for newly rescued boutique cards and persist complete card_centroids.npz
+        for idx_c, c_can in enumerate(canon_cids):
+            if int(c_can) not in card_coh_map:
+                card_coh_map[int(c_can)] = (round(float(Cohp_canon[idx_c]), 4), round(float(Coht_canon[idx_c]), 4))
         if out_dir != inputs_dir:
-            merged_cids = list(c_npz_data["cids"].astype(np.int32).tolist())
-            merged_cp = [c_npz_data["cent_posts"][i] for i in range(len(merged_cids))]
-            merged_cf = [c_npz_data["cent_fused"][i] for i in range(len(merged_cids))]
-            merged_ct = [c_npz_data["cent_t1"][i] for i in range(len(merged_cids))]
-            seen_cent_cids = set(merged_cids)
-            for idx_c, c_can in enumerate(canon_cids):
-                if c_can not in seen_cent_cids:
-                    seen_cent_cids.add(c_can)
-                    merged_cids.append(int(c_can))
-                    merged_cp.append(Cp_canon[idx_c])
-                    merged_cf.append(Cf_canon[idx_c])
-                    merged_ct.append(Ct_canon[idx_c])
-            np.savez(
-                out_dir / "card_centroids.npz",
-                cids=np.asarray(merged_cids, dtype=np.int32),
-                cent_posts=np.asarray(merged_cp, dtype=np.float32),
-                cent_fused=np.asarray(merged_cf, dtype=np.float32),
-                cent_t1=np.asarray(merged_ct, dtype=np.float32),
-                mu_posts=c_npz_data["mu_posts"],
-                mu_fused=c_npz_data["mu_fused"],
-                mu_t1=c_npz_data["mu_t1"],
+            augmented_npz = augment_card_centroids_npz(
+                c_npz_data,
+                canon_cids,
+                cp_canon=Cp_canon,
+                cf_canon=Cf_canon,
+                ct_canon=Ct_canon,
+                ctext_canon=Ctext_canon,
+                cohp_canon=Cohp_canon,
+                cohf_canon=Cohf_canon,
+                coht_canon=Coht_canon,
             )
+            np.savez(out_dir / "card_centroids.npz", **augmented_npz)
     else:
         canon_cards = stage_a_cards
 

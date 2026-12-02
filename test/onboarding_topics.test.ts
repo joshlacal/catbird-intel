@@ -336,7 +336,7 @@ describe("Canonical Topic Lenses & mainstream query resolution", () => {
       "at://did:plc:xg4h4n7w5mh3m4uoi27me4hh/app.bsky.feed.generator/topic-streaming-tv",
     ]);
 
-    // Every high-cadence (>= 42/wk = 6/day), curator, or link-heavy follow gets originals_only even on balanced pace
+    // Every high-cadence (>= 42/wk = 6/day), curator, or link-heavy follow gets originals_only on balanced pace
     for (const f of solved.follows) {
       if (
         f.estimatedPostsPerWeek >= 42 ||
@@ -347,6 +347,44 @@ describe("Canonical Topic Lenses & mainstream query resolution", () => {
         expect(f.hideReposts).toBe(true);
         expect(f.deliveryMode).toBe("originals_only");
       }
+    }
+
+    // 5. On `lively` pace, <45%-repost high-cadence, curator, and link-heavy accounts stay `follow_all`!
+    const livelySolved = await (
+      await handler(
+        new Request("http://intel.local/xrpc/blue.catbird.onboarding.solveBundle", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            selections: [
+              { communityId: 4155, weight: 1 },
+              { communityId: 1639, weight: 2 },
+            ],
+            controls: { pace: "lively", originalsOnlyForHeavyReposters: true },
+          }),
+        }),
+      )
+    ).json() as {
+      follows: {
+        role: string;
+        estimatedPostsPerWeek: number;
+        whyPicked: string;
+        hideReposts: boolean;
+        recommendOriginalsOnly: boolean;
+        deliveryMode: string;
+      }[];
+    };
+    const livelyTarget = livelySolved.follows.filter(
+      (f) =>
+        f.estimatedPostsPerWeek >= 42 ||
+        f.role === "scene_curator" ||
+        f.whyPicked.toLowerCase().includes("articles and links"),
+    );
+    expect(livelyTarget.length).toBeGreaterThan(0);
+    for (const f of livelyTarget) {
+      expect(f.recommendOriginalsOnly).toBe(false);
+      expect(f.hideReposts).toBe(false);
+      expect(f.deliveryMode).toBe("follow_all");
     }
   });
 
@@ -436,6 +474,39 @@ describe("Canonical Topic Lenses & mainstream query resolution", () => {
       checkQuery("bridgerton", "topic-streaming-tv", [1639]);
       checkQuery("bake off", "topic-cozy-tv", [6146]);
       checkQuery("houseplants", "topic-houseplants-garden", [4607, 2560, 5630]);
+
+      // Verify generated candidate bundle keeps <45%-repost high-cadence/curator accounts at `follow_all`
+      // on `lively` pace while recommending `originals_only` on `balanced` pace!
+      for (const comm of engine.bundle.communities) {
+        for (const m of comm.members) {
+          if (m.repostShareBps < 4500) {
+            expect(m.recommendedMode).toBe("follow_all");
+          } else {
+            expect(m.recommendedMode).toBe("originals_only");
+          }
+        }
+      }
+      const commWithCuratorOrFast = engine.bundle.communities.find((c) =>
+        c.members.some((m) => m.repostShareBps < 4500 && (m.estimatedPostsPerWeek >= 42 || m.role === "scene_curator")),
+      )!;
+      expect(commWithCuratorOrFast).toBeDefined();
+      const targetMember = commWithCuratorOrFast.members.find(
+        (m) => m.repostShareBps < 4500 && (m.estimatedPostsPerWeek >= 42 || m.role === "scene_curator"),
+      )!;
+      const solvedBalanced = engine.solveBundle({
+        selections: [{ communityId: commWithCuratorOrFast.communityId, weight: 1 }],
+        pinnedDids: [targetMember.did],
+        controls: { pace: "balanced", originalsOnlyForHeavyReposters: true },
+        unauthenticated: false,
+      });
+      const solvedLively = engine.solveBundle({
+        selections: [{ communityId: commWithCuratorOrFast.communityId, weight: 1 }],
+        pinnedDids: [targetMember.did],
+        controls: { pace: "lively", originalsOnlyForHeavyReposters: true },
+        unauthenticated: false,
+      });
+      expect(solvedBalanced.follows.find((f) => f.did === targetMember.did)?.deliveryMode).toBe("originals_only");
+      expect(solvedLively.follows.find((f) => f.did === targetMember.did)?.deliveryMode).toBe("follow_all");
     },
   );
 });

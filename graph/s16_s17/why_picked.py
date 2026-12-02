@@ -3,11 +3,12 @@
 
 The catalog used to say "Core scene anchor · strong original posts" for every account that fell
 through the other roles, a quality claim nothing measured: blog self-promotion feeds whose posts are
-headline links got it too. The line now states only what was measured:
+headline links got it too. The line now states only measured public signals:
 
-- accounts whose own posts in the export window are mostly links: "Shares articles and links"
-- everyone else in the role: "Core scene anchor · mostly original posts" (the role already means
-  a repost share below 42%)
+- accounts whose own posts in the export window are mostly links:
+  "Frequently shares articles and links"
+- everyone else in the role:
+  "Followed by members of this community · mostly original posts" (the role means <42% reposts)
 
 Link counts come from `build_onboarding_signals.py --link-stats-out` (own non-reply posts, and how
 many of them carry a link, over the activity window).
@@ -24,7 +25,7 @@ import re
 import sys
 from typing import Any
 
-# Own posts in the window needed before the link share is trusted.
+# Minimum own posts in the window before computing link share.
 MIN_POSTS = 5
 # Share of own posts carrying a link at which the account is described as a link sharer.
 MIN_LINK_SHARE = 0.5
@@ -50,8 +51,8 @@ def is_link_sharer(stats: tuple[int, int] | None) -> bool:
 
 def anchor_why(est_ppw: int, stats: tuple[int, int] | None) -> str:
     if is_link_sharer(stats):
-        return f"Shares articles and links · ~{est_ppw}/wk"[:MAX_LEN]
-    return f"Core scene anchor · mostly original posts · ~{est_ppw}/wk"[:MAX_LEN]
+        return f"Frequently shares articles and links · ~{est_ppw}/wk"[:MAX_LEN]
+    return f"Followed by members of this community · mostly original posts · ~{est_ppw}/wk"[:MAX_LEN]
 
 
 def relabel(doc: dict[str, Any], stats: dict[str, tuple[int, int]]) -> dict[str, int]:

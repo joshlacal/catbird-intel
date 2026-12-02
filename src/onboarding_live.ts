@@ -18,18 +18,20 @@
  * Design: docs/design-docs/2026-11-22-live-onboarding.md (workspace root repository).
  */
 import { readFileSync } from "node:fs";
-import type {
-  BundleControlsInput,
-  CalibrationSwipeAnswerInput,
-  CommunityRole,
-  CommunitySelectionInput,
-  IntelMemberEntry,
-  S17CatalogEngine,
+import {
+  shouldRecommendOriginalsOnlyForMember,
+  type BundleControlsInput,
+  type CalibrationSwipeAnswerInput,
+  type CommunityRole,
+  type CommunitySelectionInput,
+  type IntelMemberEntry,
+  type S17CatalogEngine,
 } from "./intel_catalog.ts";
 import { generateDuels, type DuelSource } from "./onboarding_duels.ts";
 import {
   LIVE_ONBOARDING_DEFAULTS,
   type FollowSpaceVectors,
+  type FollowTasteSignal,
   type FollowsFetcher,
   type LiveAccountSignals,
   type LiveOnboardingConfig,
@@ -49,6 +51,7 @@ export { LIVE_ONBOARDING_DEFAULTS, allocateByWeight };
 export { createPublicFollowsFetcher } from "./onboarding_follows.ts";
 export type {
   FollowSpaceVectors,
+  FollowTasteSignal,
   FollowsFetcher,
   LiveAccountSignals,
   LiveOnboardingConfig,
@@ -118,6 +121,7 @@ export class LiveOnboardingEngine {
     for (const community of this.catalog.bundle.communities) {
       const own: IntelMemberEntry[] = [];
       for (const member of community.members) {
+        if (own.length >= this.config.maxPoolPerScene) break;
         if (this.memberHome.has(member.did) || !this.catalog.isAccountAllowed(member.did, false)) continue;
         this.memberHome.set(member.did, { communityId: community.communityId, member });
         own.push(member);
@@ -127,6 +131,7 @@ export class LiveOnboardingEngine {
     for (const community of this.catalog.bundle.communities) {
       const merged = this.membersByCommunity.get(community.communityId)!;
       for (const member of poolByCommunity.get(community.communityId) ?? []) {
+        if (merged.length >= this.config.maxPoolPerScene) break;
         if (this.memberHome.has(member.did) || !this.catalog.isAccountAllowed(member.did, false)) continue;
         this.memberHome.set(member.did, { communityId: community.communityId, member });
         merged.push(member);
@@ -169,6 +174,7 @@ export class LiveOnboardingEngine {
       seed,
       lastSeenAt: t,
       follows: new Set<string>(),
+      tasteFollows: [],
       followsLoad: null,
       followsLoading: false,
       followsLoadedAt: null,
@@ -194,7 +200,7 @@ export class LiveOnboardingEngine {
       // request's follows can never show up in another's. The order comes from the day instead.
       const session = this.newSession(this.seedFor(viewer, t), t);
       this.noteFollows(session, seedFollowDids);
-      session.centroid = tasteCentroid(this.vectors, this.config, seedFollowDids);
+      session.centroid = tasteCentroid(this.vectors, this.config, seedFollowDids, this.liveSignals);
       return session;
     }
     const key = viewer.did;
@@ -214,11 +220,13 @@ export class LiveOnboardingEngine {
 
     if (!this.followsFetcher) {
       if (session.centroid === undefined && seedFollowDids.length > 0) {
-        session.centroid = tasteCentroid(this.vectors, this.config, seedFollowDids);
+        session.centroid = tasteCentroid(this.vectors, this.config, seedFollowDids, this.liveSignals);
       }
       return session;
     }
-    if (!session.followsLoading && t >= session.followsNextAt) this.startFollowsLoad(session, viewer.did);
+    if (!session.followsLoading && t >= session.followsNextAt) {
+      this.startFollowsLoad(session, viewer.did, seedFollowDids);
+    }
     // Only the first load is worth waiting for; a refresh adds the few accounts followed since.
     if (session.followsLoading && session.followsLoadedAt === null && session.followsLoad) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -229,6 +237,9 @@ export class LiveOnboardingEngine {
         }),
       ]);
       clearTimeout(timer);
+    }
+    if (session.centroid === undefined && !session.followsLoading && seedFollowDids.length > 0) {
+      session.centroid = tasteCentroid(this.vectors, this.config, seedFollowDids, this.liveSignals);
     }
     return session;
   }
@@ -247,7 +258,7 @@ export class LiveOnboardingEngine {
     return seededHash(`${viewer.did}:${Math.floor((t + offset) / stretch)}`, this.orderSalt);
   }
 
-  private startFollowsLoad(session: Session, viewerDid: string): void {
+  private startFollowsLoad(session: Session, viewerDid: string, seedFollowDids: readonly string[] = []): void {
     session.followsLoading = true;
     // After one complete load, a refresh only needs the follows made since: it stops at the
     // account that was newest last time.
@@ -259,18 +270,30 @@ export class LiveOnboardingEngine {
         await this.followsFetcher!(viewerDid, (dids) => {
           if (newest === undefined) {
             newest = dids[0] ?? null;
-            // Taste comes from the first page alone (the hundred most recent follows), so it does
-            // not depend on how much of a long follow list had arrived when a list was first built.
-            if (session.centroid === undefined) session.centroid = tasteCentroid(this.vectors, this.config, dids);
+          }
+          // Accumulate follows across pages (newest-first) so tasteCentroid can prefer older kept
+          // follows over a recent page-1 impulse/onboarding burst and weight by producer quality.
+          if (session.centroid === undefined && session.tasteFollows.length < this.config.maxTasteFollows) {
+            const room = this.config.maxTasteFollows - session.tasteFollows.length;
+            session.tasteFollows.push(...dids.slice(0, room));
           }
           this.noteFollows(session, dids);
           return stopAt !== null && dids.includes(stopAt);
         });
+        if (session.centroid === undefined) {
+          const source = session.tasteFollows.length > 0 ? session.tasteFollows : seedFollowDids;
+          session.centroid = tasteCentroid(this.vectors, this.config, source, this.liveSignals);
+          session.tasteFollows = [];
+        }
         session.followsLoadedAt = this.now();
         session.followsNextAt = session.followsLoadedAt + this.config.followsRefreshMs;
         if (newest) session.newestFollow = newest;
       } catch {
         // What arrived is still used; the rest is tried again shortly.
+        if (session.centroid === undefined && session.tasteFollows.length > 0) {
+          session.centroid = tasteCentroid(this.vectors, this.config, session.tasteFollows, this.liveSignals);
+          session.tasteFollows = [];
+        }
         session.followsNextAt = this.now() + this.config.followsRetryMs;
       } finally {
         this.releaseFollowLoad();
@@ -312,9 +335,14 @@ export class LiveOnboardingEngine {
       }
       return restored;
     }
-    // From here on the session's taste is settled: a first page of follows that arrives later
-    // does not change it, so scenes built before and after it are ordered the same way.
-    if (session.centroid === undefined) session.centroid = null;
+    // From here on the session's taste is settled: pages arriving after followsBudgetMs do not
+    // change it, so scenes built before and after it are ordered the same way.
+    if (session.centroid === undefined) {
+      session.centroid = session.tasteFollows.length > 0
+        ? tasteCentroid(this.vectors, this.config, session.tasteFollows, this.liveSignals)
+        : null;
+      session.tasteFollows = [];
+    }
     const centroid = session.centroid;
 
     const scored = scoreMembers(members, centroid, session.seed, this.vectors, this.config, this.liveSignals);
@@ -430,10 +458,12 @@ export class LiveOnboardingEngine {
 
     const members = ordered.map(({ member, tier }) => {
       const samplePostUri = this.samplePostOf(member, viewer);
+      const recommendOriginalsOnly = shouldRecommendOriginalsOnlyForMember(member, "balanced");
       return {
         did: member.did,
         role: member.role,
-        recommendedMode: member.recommendedMode,
+        recommendedMode: recommendOriginalsOnly ? ("originals_only" as const) : member.recommendedMode,
+        recommendOriginalsOnly,
         whyPicked: member.whyPicked,
         rankScoreBps: member.rankScoreBps,
         repostShareBps: member.repostShareBps,
@@ -447,7 +477,7 @@ export class LiveOnboardingEngine {
     // Posts by the people the viewer would follow come first, then the scene's own samples.
     const samplePosts: typeof base.samplePosts = [];
     const seenPosts = new Set<string>();
-    for (const { member } of ordered.slice(0, this.config.boostedLineup)) {
+    for (const { member } of ordered.slice(0, Math.max(this.config.boostedLineup, this.config.cardFaces))) {
       const uri = this.samplePostOf(member, viewer);
       if (!uri || seenPosts.has(uri)) continue;
       seenPosts.add(uri);
@@ -525,13 +555,28 @@ export class LiveOnboardingEngine {
     pinnedDids?: string[];
     excludedDids?: string[];
     seedFollowDids?: string[];
+    queries?: string[];
+    q?: string | null;
   }, viewer: ViewerRef) {
     const t0 = performance.now();
     const session = await this.session(viewer, params.seedFollowDids);
     const pace = params.controls?.pace ?? "balanced";
     const repostTamer = params.controls?.originalsOnlyForHeavyReposters ?? true;
     const excluded = new Set(params.excludedDids ?? []);
-    const plan = planScenes(this.catalog, this.config, params.selections, params.swipes ?? [], params.targetSize);
+    const queryList = [...(params.queries ?? []), params.q ?? ""].map((query) => query.trim()).filter(Boolean);
+    const allowDefaultScenes = queryList.length === 0;
+    const effectiveSelections =
+      params.selections.length > 0 || allowDefaultScenes
+        ? params.selections
+        : queryList
+            .flatMap((qStr) =>
+              this.catalog.listCommunities({ q: qStr, limit: 2, unauthenticated: viewer.unauthenticated }).communities,
+            )
+            .slice(0, 4)
+            .map((c) => ({ communityId: c.communityId, weight: 1 }));
+    const plan = planScenes(
+      this.catalog, this.config, effectiveSelections, params.swipes ?? [], params.targetSize, allowDefaultScenes,
+    );
 
     interface Pick { communityId: number; member: IntelMemberEntry }
     const used = new Set<string>();
@@ -573,9 +618,8 @@ export class LiveOnboardingEngine {
 
     const picks: Pick[] = [...plan.flatMap((scene) => groups.get(scene.communityId) ?? []), ...extras];
     const toFollow = ({ communityId, member }: Pick) => {
-      const heavyReposter = member.recommendedMode === "originals_only" ||
-        (pace === "calm" && member.repostShareBps >= 2500 && member.estimatedPostsPerWeek > 35);
-      const hideReposts = repostTamer && heavyReposter;
+      const recommendOriginalsOnly = shouldRecommendOriginalsOnlyForMember(member, pace);
+      const hideReposts = repostTamer && recommendOriginalsOnly;
       const samplePostUri = this.samplePostOf(member, viewer);
       return {
         did: member.did,
@@ -584,6 +628,7 @@ export class LiveOnboardingEngine {
         role: member.role,
         deliveryMode: hideReposts ? ("originals_only" as const) : ("follow_all" as const),
         hideReposts,
+        recommendOriginalsOnly,
         whyPicked: member.whyPicked,
         estimatedPostsPerWeek: member.estimatedPostsPerWeek,
         ...(samplePostUri ? { samplePostUri } : {}),
@@ -607,6 +652,18 @@ export class LiveOnboardingEngine {
 
     const coveredIds = [...new Set(picks.map((p) => p.communityId))];
     const auxiliary = this.catalog.auxiliaryFor(coveredIds, coveredIds, viewer.unauthenticated);
+    const topicFeeds = this.catalog.topicFeedsFor({
+      queries: queryList,
+      communityIds: [...effectiveSelections.map((s) => s.communityId), ...coveredIds],
+    });
+    const seenFeedUris = new Set<string>();
+    const feeds: { uri: string; communityId: number; communityTitle: string }[] = [];
+    for (const f of [...topicFeeds, ...auxiliary.feeds]) {
+      if (seenFeedUris.has(f.uri)) continue;
+      seenFeedUris.add(f.uri);
+      feeds.push(f);
+      if (feeds.length >= 8) break;
+    }
     const followedInScenes = new Set<string>();
     for (const scene of plan) {
       if (!scene.picked) continue;
@@ -630,7 +687,7 @@ export class LiveOnboardingEngine {
         coveredCommunities: coveredIds.length,
       },
       follows,
-      feeds: auxiliary.feeds,
+      feeds,
       starterPacks: auxiliary.starterPacks,
       harmoniousNeighbors: auxiliary.harmoniousNeighbors.map((c) => this.decorate(c, session, viewer)),
       bench: alternates.map(toFollow),
@@ -647,6 +704,8 @@ export class LiveOnboardingEngine {
     pinnedDids?: string[];
     excludedDids?: string[];
     seedFollowDids?: string[];
+    queries?: string[];
+    q?: string | null;
   }, viewer: ViewerRef) {
     // Solved with everything the lineup will be solved with, so the preview is of that lineup.
     const solved = await this.solveBundle({
@@ -657,6 +716,8 @@ export class LiveOnboardingEngine {
       pinnedDids: params.pinnedDids,
       excludedDids: params.excludedDids,
       seedFollowDids: params.seedFollowDids,
+      queries: params.queries,
+      q: params.q,
     }, viewer);
     const session = await this.session(viewer, params.seedFollowDids);
     const limit = clamp(params.limit ?? 20, 1, 40);

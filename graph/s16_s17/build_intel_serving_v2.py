@@ -45,10 +45,31 @@ LINK_STATS: dict[str, tuple[int, int]] = {}
 
 LAKE = pathlib.Path("/Users/joshlacalamito/catbird-lake-local")
 S17_DIR = LAKE / "s17-picker-v1-20261030"
+S17_SIGNALS_DIR = LAKE / "s17-picker-v1-20261030"
 S16_DIR = LAKE / "s16-s17-20261030"
 OUT_PATH = S17_DIR / "intel_serving_v2.json"
 
-CATALOG_VERSION = "s17_rev6_intel_v2_20261121"
+CATALOG_VERSION = "s17_rev7_intel_v2_20261201"
+
+
+def resolve_s17_file(filename: str) -> pathlib.Path:
+    cand = S17_DIR / filename
+    if cand.exists():
+        return cand
+    return S17_SIGNALS_DIR / filename
+
+
+def resolve_card_centroids_file() -> pathlib.Path:
+    # A custom build directory takes precedence over artifacts from the default run.
+    candidates = (
+        S17_DIR / "card_centroids_serving.npz",
+        S17_DIR / "card_centroids.npz",
+        S17_SIGNALS_DIR / "card_centroids_serving.npz",
+        S17_SIGNALS_DIR / "card_centroids.npz",
+    )
+    return next((path for path in candidates if path.is_file()), candidates[-1])
+
+
 _B32_SET = set("abcdefghijklmnopqrstuvwxyz234567")
 
 
@@ -77,14 +98,21 @@ def expand_feed_uri(s: str) -> str:
 # Complete, human-curated taxonomy for all 104 S17 scenes:
 # scene_id -> (sceneTitle, sceneSlug, macroCategory, sfSymbolName)
 SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
+    0: ("College Football & Saturday Gameday", "college-football-gameday", "sports_motorsport", "american.football.fill"),
+    2: ("Sun Belt & Mid-Major College Sports", "sunbelt-college-sports", "sports_motorsport", "sportscourt.circle.fill"),
+    4: ("Brazilian Pop Divas & Stan Culture", "br-pop-divas-fandom", "music_audio", "sparkles"),
     6: ("Turkish Literature & Pop Culture", "turkish-lit-culture", "world_languages", "globe.europe.africa.fill"),
     8: ("Japanese Everyday Life & Photography", "jp-daily-photo", "world_languages", "camera.macro"),
     11: ("Fursuit Makers & Convention Craft", "fursuit-makers", "cities_craft_food", "scissors"),
+    12: ("Linux, Open Source & Homelab Builders", "linux-homelab-builders", "software_ai_tech", "server.rack"),
     13: ("Warcraft & Character Concept Art", "warcraft-character-art", "arts_illustration", "wand.and.stars"),
     14: ("Indie English VTubers & Art Streamers", "en-vtubers-art", "film_tv_anime", "sparkles.tv.fill"),
+    16: ("My Little Pony & Animated Fandom Art", "mlp-animated-fanart", "arts_illustration", "star.circle.fill"),
+    18: ("Brazilian Astrology & Regional Fan Clubs", "br-astrology-fanclubs", "world_languages", "moon.stars"),
     19: ("Pokémon, Undertale & Indie Fan Art", "pokemon-undertale-art", "arts_illustration", "paintpalette.fill"),
     21: ("Spanish Comics, Games & Humor", "es-comics-games", "world_languages", "bubble.left.and.bubble.right.fill"),
     22: ("Urbanism, Cycling & Active Mobility", "urbanism-cycling", "cities_craft_food", "bicycle"),
+    23: ("Space Imagery & Everyday Curiosity", "space-imagery-curiosity", "science_nature", "sparkles"),
     24: ("Fate/FGO & Touken Ranbu Illustrators", "jp-fgo-touken-art", "arts_illustration", "paintbrush.pointed.fill"),
     25: ("Nature, Bird & Street Photography", "nature-street-photo", "science_nature", "camera.aperture"),
     26: ("Star Fox & Kemono Creature Artists", "kemono-starfox-art", "arts_illustration", "pawprint.circle.fill"),
@@ -99,6 +127,7 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     36: ("Stand-Up Comedy, Banter & Doctor Who", "comedy-banter-drwho", "film_tv_anime", "mic.fill"),
     37: ("Indie Animation & Minecraft Creators", "indie-anim-minecraft", "games_interactive", "cube.fill"),
     38: ("Indie Game Dev, Shaders & Game Writing", "indie-gamedev-craft", "games_interactive", "gamecontroller.fill"),
+    39: ("African Bluesky, Pop Stans & Streetwear", "african-bsky-pop-streetwear", "world_languages", "globe.europe.africa.fill"),
     40: ("French Bande Dessinée, Tech & Culture", "fr-bd-culture", "world_languages", "text.book.closed.fill"),
     41: ("Japanese Manga & Anime Illustrators", "jp-manga-illustrators", "arts_illustration", "scribble.variable"),
     42: ("US Sports, NBA, MLB & Analytics", "us-sports-analytics", "sports_motorsport", "baseball.fill"),
@@ -106,6 +135,7 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     44: ("Brazilian Music & Pop Journalism", "br-music-journalism", "music_audio", "headphones"),
     45: ("Brazilian TV & Pop Commentary", "br-tv-pop", "film_tv_anime", "tv.fill"),
     46: ("World Football, Premier League & Tactics", "world-football-soccer", "sports_motorsport", "soccerball"),
+    47: ("Independent & Community Radio", "community-indie-radio", "music_audio", "radio.fill"),
     48: ("Japanese Original-Character & Doujin Art", "jp-oc-doujin-art", "arts_illustration", "sparkles"),
     49: ("Bravo & Reality TV Fandom", "reality-tv-bravo", "film_tv_anime", "popcorn.fill"),
     50: ("K-Pop Girl Groups & SHINee Fandom", "kpop-fandom", "music_audio", "music.mic"),
@@ -124,11 +154,14 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     63: ("Mathematics, Libraries & KidLit", "math-libraries-kidlit", "books_writing_comics", "function"),
     64: ("History, Archaeology & Medieval Studies", "history-archaeology", "news_civics_history", "scroll.fill"),
     65: ("Destiny, Speedrunning & Elder Scrolls", "destiny-speedrun-rpg", "games_interactive", "bolt.horizontal.fill"),
+    66: ("Thai Illustrators & Original Characters", "thai-illustrators-oc", "arts_illustration", "paintbrush.fill"),
     67: ("AT Protocol, Bluesky & Creative Coding", "atproto-creative-code", "software_ai_tech", "network"),
     69: ("Uruguayan & Eurovision Pop Culture", "uruguay-eurovision", "world_languages", "music.note.tv.fill"),
     70: ("JRPG Streamers & Anime Rhythm Fandom", "jrpg-streamers", "games_interactive", "dpad.fill"),
     71: ("Neuroscience, Genetics & Cell Biology", "neuro-cell-biology", "science_nature", "atom"),
     72: ("Linguistics & Cognitive Science", "linguistics-cogsci", "science_nature", "character.bubble.fill"),
+    73: ("Arabic Culture, Visual Arts & Photography", "ar-visual-arts-photo", "world_languages", "photo.on.rectangle.angled"),
+    74: ("Indie Let's Players & Commission Artists", "lets-players-oc-artists", "games_interactive", "play.rectangle.fill"),
     75: ("College Rock, R.E.M. & U2 Fans", "college-alt-rock", "music_audio", "opticaldisc.fill"),
     76: ("Webcomics & Indie Comic Strips", "webcomics-indie-comics", "books_writing_comics", "rectangle.split.2x2.fill"),
     78: ("Ball-Jointed Dolls & HoYoverse Art", "bjd-hoyoverse-art", "arts_illustration", "heart.text.square.fill"),
@@ -146,8 +179,10 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     91: ("Clean Energy & Climate Transition Policy", "clean-energy-policy", "science_nature", "wind"),
     92: ("Dropout, Alt-Comedy & Actual-Play Shows", "dropout-alt-comedy", "film_tv_anime", "theatermasks.circle.fill"),
     93: ("Old School RuneScape Community", "osrs-runescape", "games_interactive", "crown.fill"),
+    95: ("Indonesian Anime, Pop & K-Pop Fandoms", "id-anime-kpop-fandom", "world_languages", "globe.asia.australia.fill"),
     96: ("Tabletop RPGs & Warhammer Miniatures", "ttrpg-warhammer", "games_interactive", "die.face.6.fill"),
     97: ("Indie Animation & Voice Acting", "animation-voice-actors", "film_tv_anime", "waveform.and.mic"),
+    99: ("Outdoor Resilience & Emergency Preparedness", "outdoor-emergency-prep", "cities_craft_food", "backpack.fill"),
     100: ("Genshin Impact & Anime Fan Art", "genshin-anime-art", "arts_illustration", "sparkle.magnifyingglass"),
     101: ("Gunpla, Transformers & Sci-Fi Mecha", "gunpla-mecha-scifi", "arts_illustration", "gearshape.2.fill"),
     102: ("Poker, Strategy & Miami/Austin Sports", "poker-strategy-sports", "sports_motorsport", "suit.spade.fill"),
@@ -156,6 +191,7 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     107: ("Final Fantasy XIV Players & Artists", "ffxiv-community", "games_interactive", "sparkles"),
     109: ("Dutch Books, Nature & Everyday Life", "nl-culture-nature", "world_languages", "tulip"),
     110: ("Swifties & Pop Music Fandoms", "swifties-pop-fandom", "music_audio", "star.fill"),
+    111: ("Sighthounds, Borzois & Dog Photography", "sighthounds-borzoi-dogs", "science_nature", "dog.fill"),
     112: ("Phish & Live Jam Bands", "phish-jam-bands", "music_audio", "music.note.list"),
     113: ("AI, Machine Learning & HCI Research", "ai-ml-hci-research", "software_ai_tech", "cpu.fill"),
     114: ("Nordic & Finnish Ecology, Art & Football", "nordic-fi-community", "world_languages", "snowflake"),
@@ -173,6 +209,8 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     127: ("Economics Research & EconSky", "economics-econsky", "news_civics_history", "chart.bar.xaxis"),
     128: ("Pacific Northwest Sports & Sounders", "pnw-seattle-sports", "sports_motorsport", "sportscourt.fill"),
     129: ("Astronomy, Planetary Science & Spaceflight", "astronomy-spaceflight", "science_nature", "telescope.fill"),
+    130: ("Classic Pop Icons & Music Fandom", "classic-pop-icons", "music_audio", "music.quarternote.3"),
+    131: ("Hi-Fi Audio, Turntables & Headphone Gear", "hifi-audiophile-gear", "music_audio", "hifispeaker.2.fill"),
     132: ("Hazbin Hotel & Hellaverse Fandom", "hellaverse-fandom", "film_tv_anime", "flame.fill"),
     133: ("Hungarian Bluesky Community", "hungarian-community", "world_languages", "globe.europe.africa.fill"),
     134: ("New Orleans Culture & Saints", "new-orleans-nola", "cities_craft_food", "music.quarternote.3"),
@@ -180,6 +218,7 @@ SCENE_TAXONOMY_104: dict[int, tuple[str, str, str, str]] = {
     137: ("Touhou Project & Japanese Pixel Indie", "touhou-jp-pixel", "games_interactive", "sparkles"),
     138: ("Nijisanji & Japanese Streamer Fan Art", "nijisanji-jp-streamers", "film_tv_anime", "play.tv.fill"),
     139: ("Buffalo Bills & Sabres Supporters", "buffalo-bills-sabres", "sports_motorsport", "american.football.fill"),
+    146: ("Korean Drama & Actor Fandom", "kdrama-actor-fandom", "film_tv_anime", "tv.circle.fill"),
     150: ("Croatian Bluesky Community", "croatian-community", "world_languages", "globe.europe.africa.fill"),
 }
 
@@ -191,8 +230,20 @@ CONCEPT_SYNONYM_RULES: list[tuple[re.Pattern[str], list[str]]] = [
      ["homelab", "self-hosted", "linux", "kubernetes", "proxmox", "tailscale", "nixos", "devops", "sysadmin", "docker", "nas"]),
     (re.compile(r"\btools for thought\b|\blocal-first\b", re.I),
      ["obsidian", "pkms", "crdt", "sync", "homelab", "self-hosted", "notetaking"]),
-    (re.compile(r"\bhome cooking\b|\bsourdough\b|\bfood writers\b", re.I),
-     ["coffee", "espresso", "pourover", "baking", "culinary", "recipes", "kitchen", "fermentation"]),
+    (re.compile(r"\bhome cooking\b|\bsourdough\b|\bfood writers\b|\bfood,\s*cooking\b", re.I),
+     ["coffee", "espresso", "pourover", "baking", "bake off", "gbbo", "culinary", "recipes", "cookbooks", "kitchen", "fermentation", "home cooking"]),
+    (re.compile(r"\binterior design\w*\b|\barchitecture\b.*\bbuilt environment\b|\bold house\b|\bfurniture\b", re.I),
+     ["interior", "interiors", "interior decorator", "interior decorators", "decorator", "decorators", "decor", "home decor", "renovation", "mid-century", "home styling", "architecture"]),
+    (re.compile(r"\bhouseplants?\b|\borchid\w*\b|\bsucculent\w*\b|\bflower farmers?\b|\bdahlia\w*\b|\bnative plant\w*\b|\bgardeners?\b", re.I),
+     ["houseplants", "houseplant", "indoor plants", "orchids", "succulents", "dahlias", "flower farming", "gardening", "gardeners", "native plants", "horticulture"]),
+    (re.compile(r"\bbeekeepers?\b|\bhome growers?\b|\bsustainable food systems\b.*\bfarming\b|\bsmall farmers?\b", re.I),
+     ["chicken", "chickens", "chicken news", "backyard chickens", "laying hens", "hens", "poultry", "coop", "flock", "homestead", "homesteading", "hobby farm", "beekeeping"]),
+    (re.compile(r"\bbridgerton\b|\bpolin\b|\bseverance\b|\bthe rookie\b|\bstranger things\b", re.I),
+     ["netflix", "streaming", "streaming tv", "stranger things", "bridgerton", "severance", "the diplomat", "squid game", "love is blind", "wednesday", "prestige tv"]),
+    (re.compile(r"\buk reality tv\b|\bsurvivor\b.*\breality\b|\bbravo\b.*\breality\b|\bbig brother\b", re.I),
+     ["bake off", "gbbo", "great british bake off", "cozy tv", "comfort tv", "british tv", "traitors", "strictly", "survivor", "bravo", "reality tv"]),
+    (re.compile(r"\bhome sewing\b|\bdressmaking\b|\bquilters?\b|\bknitting\b|\bfiber art\w*\b|\bpotters?\b|\bceramic\w*\b|\bwoodworkers?\b", re.I),
+     ["sewing", "home sewing", "dressmaking", "sewist", "quilting", "knitting", "crochet", "fiber arts", "embroidery", "pottery", "ceramics", "woodworking", "makers"]),
     (re.compile(r"\beconomists?\b|\beconsky\b|\bfinance and markets\b", re.I),
      ["macro", "macroeconomics", "fed", "inflation", "monetary policy", "fintwit", "gdp", "labor market"]),
     (re.compile(r"\bentomology\b|\bnature & street photographers\b|\bnature and wildlife\b", re.I),
@@ -291,21 +342,22 @@ def classify_member(
     else:
         role = "anchor_creator"
 
+    # Keep unconditional stored `recommendedMode` strictly for genuine >=45%-repost accounts;
+    # pace-dependent (<45% repost) cadence, curator, and link-share filtering lives in
+    # `shouldRecommendOriginalsOnlyForMember(member, pace)` so `pace == "lively"` preserves `follow_all`.
     mode = "originals_only" if repost_bps >= 4500 else "follow_all"
 
-    # Crisp, non-PII algorithmic "Why picked" explanation
+    # Plain, factual explanations stating only measured public signals (never editorial vouching)
     if role == "visual_maker":
         pct = max(42, min(99, round(media_bps / 100)))
-        why = f"Visual maker · {pct}% media posts · ~{est_ppw}/wk"
+        why = f"Posts original photos and media ({pct}% media) · ~{est_ppw}/wk"
     elif role == "scene_curator":
-        if mode == "originals_only":
-            why = f"Scene curator · shares community highlights · Originals Only tames reposts"
-        else:
-            why = f"Scene curator · surfaces standout voices · ~{est_ppw}/wk"
+        rp_pct = max(22, min(99, round(repost_bps / 100)))
+        why = f"Frequently shares reposts ({rp_pct}% reposts) · ~{est_ppw}/wk"
     elif role == "project_or_studio":
-        why = f"Project, studio, or publication feed · ~{est_ppw}/wk"
+        why = f"Organization, publication, or group account · ~{est_ppw}/wk"
     elif role == "conversationalist":
-        why = f"Conversational regular · active community threads · ~{est_ppw}/wk"
+        why = f"Active in community replies · ~{est_ppw}/wk"
     else:
         why = why_picked.anchor_why(est_ppw, LINK_STATS.get(did))
 
@@ -372,7 +424,7 @@ def write_onboarding_pool(
     pool_dids = {cand["did"] for cands in cards_by_cid.values() for cand in cands}
 
     sig_tbl = pq.read_table(
-        S17_DIR / "candidate_signals.parquet",
+        resolve_s17_file("candidate_signals.parquet"),
         columns=[
             "did", "slab_img_frac", "posts_per_day", "curator_boost", "pq_posts", "pq_originals",
             "pq_mutual_share", "claude_acct_type", "c5_pred_type", "c5_p_brand", "s13_score",
@@ -482,8 +534,9 @@ def build_bundle(
 
     # Safety & exclusion sets
     purge_dids = set((LAKE / "s5-sweep-20261030/purge_dids.txt").read_text().splitlines())
-    non_org = set((S17_DIR / "non_organic_exclude_dids.txt").read_text().splitlines())
-    overrides = json.loads((S17_DIR / "manual_overrides.json").read_text())
+    non_org = set(resolve_s17_file("non_organic_exclude_dids.txt").read_text().splitlines())
+    non_org_dids = {line.split("\t", 1)[0].strip() for line in non_org if line.strip()}
+    overrides = json.loads(resolve_s17_file("manual_overrides.json").read_text())
     manual_excl = set(overrides.get("excluded_dids", []))
     manual_approved = set(overrides.get("approved_dids", []))
 
@@ -507,9 +560,9 @@ def build_bundle(
         if nou:
             no_unauth_all.add(d)
 
-    unsafe_dids = hfr_dids | purge_dids | mod_dids | non_org | manual_excl
+    unsafe_dids = hfr_dids | purge_dids | mod_dids | non_org_dids | manual_excl
 
-    # Expand S17 account table (25,400 accounts)
+    # Expand S17 account table
     acct_dids = [expand_did(a[0]) for a in cards_v1["accts"]]
     acct_followers = [int(a[2]) for a in cards_v1["accts"]]
     acct_meta_list: list[dict[str, Any]] = insp["acct_meta"]
@@ -517,7 +570,7 @@ def build_bundle(
     # Load candidate_signals for catalog DIDs
     catalog_did_set = set(acct_dids)
     sig_tbl = pq.read_table(
-        S17_DIR / "candidate_signals.parquet",
+        resolve_s17_file("candidate_signals.parquet"),
         columns=[
             "did",
             "slab_img_frac",
@@ -562,7 +615,7 @@ def build_bundle(
     unsafe_dids |= unattended_feed_dids
 
     # Load author_feeds.sqlite for clean post URI backfill + aggregate community TF-IDF terms
-    con = sqlite3.connect(S17_DIR / "author_feeds.sqlite")
+    con = sqlite3.connect(resolve_s17_file("author_feeds.sqlite"))
     sqlite_orig_uris: dict[str, list[str]] = {}
     sqlite_author_text: dict[str, str] = {}
     for did, pjson, sflag in con.execute(
@@ -624,10 +677,10 @@ def build_bundle(
         if did in catalog_did_set and len(oct_by_did[did]) < 4:
             oct_by_did[did].append(str(uri))
 
-    # Load 256d centroids (card_centroids.npz)
-    npz = np.load(S17_DIR / "card_centroids.npz")
-    cid_to_cent_idx = {int(c): i for i, c in enumerate(npz["cids"].tolist())}
-    cent_posts = npz["cent_posts"].astype(np.float32)
+    # The serving archive includes communities rescued during the card build.
+    with np.load(resolve_card_centroids_file()) as centroids:
+        cid_to_cent_idx = {int(c): i for i, c in enumerate(centroids["cids"].tolist())}
+        cent_posts = centroids["cent_posts"].astype(np.float32)
 
     # First pass: compute document frequency of aggregate community terms across 1,016 communities
     comm_raw_tokens: dict[int, collections.Counter[str]] = {}

@@ -181,6 +181,26 @@ def test_build_output_shape_and_determinism() -> None:
         assert "handle" not in a_bytes.decode() and "displayName" not in a_bytes.decode()
 
 
+def test_empirical_bayes_shrinkage_and_lowered_evidence_expected() -> None:
+    assert B.EVIDENCE_EXPECTED == 3.5
+    cnt = np.zeros((30, B.AGE_BUCKETS), dtype=np.int64)
+    rem = np.zeros_like(cnt)
+    # Overdispersed true account removal risk: half clean (1/80 = 1.25%), half rapid-unfollow (18/80 = 22.5%)
+    cnt[:, 3] = 80
+    rem[:15, 3] = 1
+    rem[15:, 3] = 18
+    k_est, var_theta = B.estimate_k(cnt, rem)
+    assert var_theta is not None and var_theta > 0.1
+    assert 25.0 <= k_est < B.DEFAULT_K
+    sc = B.score(cnt, rem, k_est)
+    min_elig = max(1, math.ceil(B.EVIDENCE_EXPECTED / sc["g"]))
+    # At ~11.9% mean removal rate, ceil(3.5 / g) = 30, so all 30 accounts w/ 80 follows get non-neutral multipliers
+    assert min_elig <= 40
+    mults = [B.multiplier(float(sc["rr"][i]), int(sc["n"][i]), min_elig) for i in range(30)]
+    assert all(m < 0.90 for m in mults[15:])
+    assert all(m > 1.08 for m in mults[:15])
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     for name, fn in tests:

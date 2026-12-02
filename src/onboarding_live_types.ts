@@ -18,9 +18,20 @@ export interface OnboardingPoolFile {
   communities: { communityId: number; members: IntelMemberEntry[] }[];
 }
 
-/** The slice of the vector store this engine needs: a producer's follow-space vector as raw int8 bytes. */
+/** Optional producer quality/hygiene summary exposed by IntelVectorStore.signalForDid. */
+export interface FollowTasteSignal {
+  eligible?: boolean;
+  hiddenFromRecommendations?: boolean;
+  qualityScoreBps?: number;
+  spamPermille?: number;
+  botPermille?: number;
+  rageBaitPermille?: number;
+}
+
+/** The slice of the vector store this engine needs: a producer's follow-space vector + optional quality signal. */
 export interface FollowSpaceVectors {
   rawVectorForDid(did: string, window: "t1"): Uint8Array | null;
+  signalForDid?(did: string): FollowTasteSignal | null;
 }
 
 /** Loads a viewer's follow list page by page. Rejecting leaves a partial list in place and is retried soon. */
@@ -47,6 +58,8 @@ export interface ViewerRef {
 export interface LiveOnboardingConfig {
   cardFaces: number;
   sheetDepth: number;
+  /** Maximum pool members retained per scene (catalog members + deep pool). */
+  maxPoolPerScene: number;
   defaultLineup: number;
   boostedLineup: number;
   /** Follows taken from a scene the viewer did not pick but chose in a taste duel. */
@@ -69,14 +82,16 @@ export interface LiveOnboardingConfig {
   maxFollowLoads: number;
   /** Offerable accounts remembered as followed, per viewer. */
   maxKeptFollows: number;
+  /** Maximum ordered follow DIDs buffered across pages for recency-resistant tasteCentroid inference. */
+  maxTasteFollows: number;
+  /** When a viewer has more than this many follows, skip/downweight the newest recentFollowSkipCount impulse follows. */
+  recentFollowSkipThreshold: number;
+  recentFollowSkipCount: number;
   /** Scene orders held per viewer; the least recently used is dropped beyond this. */
   maxListsPerSession: number;
   /**
    * An account's draw weight is 1 / (rank + rotationOffset) ^ rotationSharpness, where rank is its
-   * position in the picker's order. A higher exponent keeps the strongest accounts first more
-   * often; a higher offset treats the top few as near equals. At 1.5 and 3 the top-ranked account
-   * is in the first six in about three sessions of four, and about a quarter of first-six places
-   * go to accounts ranked below 25.
+   * position in the picker's order. At 2.1 and 3, ranks 1..25 dominate while preserving session variety.
    */
   rotationSharpness: number;
   rotationOffset: number;
@@ -94,8 +109,9 @@ export interface LiveOnboardingConfig {
 export const LIVE_ONBOARDING_DEFAULTS: LiveOnboardingConfig = {
   cardFaces: 6,
   sheetDepth: 40,
-  defaultLineup: 6,
-  boostedLineup: 12,
+  maxPoolPerScene: 45,
+  defaultLineup: 3,
+  boostedLineup: 6,
   duelLineup: 3,
   duelContentNeighbours: 10,
   duelMinLikeness: 0.5,
@@ -109,10 +125,13 @@ export const LIVE_ONBOARDING_DEFAULTS: LiveOnboardingConfig = {
   followsRetryMs: 30_000,
   maxFollowLoads: 8,
   maxKeptFollows: 10_000,
+  maxTasteFollows: 800,
+  recentFollowSkipThreshold: 80,
+  recentFollowSkipCount: 40,
   maxListsPerSession: 600,
-  rotationSharpness: 1.5,
+  rotationSharpness: 2.1,
   rotationOffset: 3,
-  personalBeta: 0.7,
+  personalBeta: 0.42,
   minFollowsForTaste: 8,
   headlinerFollowers: 20_000,
   risingFollowers: 1_500,
@@ -132,6 +151,8 @@ export interface Session {
   lastSeenAt: number;
   /** The accounts the viewer follows that this engine could offer. Their other follows are not kept. */
   follows: Set<string>;
+  /** Newest-first follows buffered across pages until tasteCentroid is settled once for the session. */
+  tasteFollows: string[];
   followsLoad: Promise<void> | null;
   followsLoading: boolean;
   /** When the follow list was last loaded to the end; null until that has happened once. */
@@ -141,8 +162,8 @@ export interface Session {
   /** The viewer's most recent follow at the last complete load. A refresh stops when it meets it. */
   newestFollow: string | null;
   /**
-   * The viewer's taste, from the first page of their follows. undefined until that page arrives
-   * or the first list is built without it; null when there is too little to infer taste from.
+   * The viewer's taste, inferred across loaded follow pages with recency & quality protection.
+   * undefined until settled; null when there is too little clean signal to infer taste from.
    * Set once and never changed, so every scene in a session is ordered by the same taste.
    */
   centroid: Float32Array | null | undefined;

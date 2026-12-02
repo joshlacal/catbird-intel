@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for link_feed_screen.py and the link-feed gate in build_onboarding_signals.py."""
+"""Tests for link_feed_screen.py and the broadened single-site + multi-domain/shortener link-feed gate."""
 from __future__ import annotations
 
 import pathlib
@@ -15,8 +15,15 @@ import link_feed_screen as LF  # noqa: E402
 import test_onboarding_signals_builder as TB  # noqa: E402
 
 T = TB.T
-FEED, ANSWERED, MIXED, CHATTY, SHORT, OUTLET = POOL = [
-    "did:plc:linkfeed", "did:plc:answered", "did:plc:mixedsites", "did:plc:chatty", "did:plc:short", "did:plc:outlet"]
+FEED, MULTIDUMP, SHORTENER, ANSWERED, CHATTY, SHORT, OUTLET = POOL = [
+    "did:plc:linkfeed",
+    "did:plc:multidump",
+    "did:plc:shortener",
+    "did:plc:answered",
+    "did:plc:chatty",
+    "did:plc:short",
+    "did:plc:outlet",
+]
 TEXT = "a headline that is long enough to sample"
 
 
@@ -29,12 +36,29 @@ def test_link_host():
 
 def test_mask_thresholds():
     m = LF.link_feed_mask(
-        np.array([10, 9, 10, 10, 10, 20, 20]),
-        np.array([10, 9, 6, 10, 10, 14, 20]),
-        np.array([10, 9, 6, 5, 10, 9, 20]),
-        np.array([0, 0, 0, 0, 1, 0, 1]))
-    # ok, too few posts, links 60%, top site 50%, 1 responder per 10 posts, top site 64% of 14 links, 1 per 20
-    assert m.tolist() == [True, False, False, False, False, True, False]
+        np.array([6, 5, 10, 10, 10, 20, 25]),
+        np.array([5, 5, 7, 6, 6, 14, 25]),
+        np.array([1, 5, 2, 4, 3, 2, 25]),
+        np.array([0, 0, 0, 0, 0, 1, 2]),
+    )
+    # 0: 6 orig, 5 linked (83%), multi-domain (top=1), 0 resp -> True (multi-domain dump)
+    # 1: 5 orig (< 6) -> False
+    # 2: 10 orig, 7 linked (70% >= 68%), multi-domain (top=2), 0 resp -> True (multi-domain dump)
+    # 3: 10 orig, 6 linked (60%), single-domain (4/6 = 67% >= 60%), 0 resp -> True (single-domain feed)
+    # 4: 10 orig, 6 linked (60% < 68%), mixed (3/6 = 50% < 60%), 0 resp -> False
+    # 5: 20 orig, 14 linked (70%), multi-domain (top=2), 1 resp (1/20 = 0.05 < 0.08) -> True
+    # 6: 25 orig, 25 linked, 2 resp (2/25 = 0.08 >= 0.08) -> False (answered)
+    assert m.tolist() == [True, False, True, True, False, True, False]
+
+    # Shortener host at 60% link share is also caught even when < 68% overall link share
+    ms = LF.link_feed_mask(
+        np.array([10, 10]),
+        np.array([6, 6]),
+        np.array([3, 3]),
+        np.array([0, 0]),
+        top_hosts=["buff.ly", "example.org"],
+    )
+    assert ms.tolist() == [True, False]
 
 
 def scenario(tmp: pathlib.Path):
@@ -45,24 +69,30 @@ def scenario(tmp: pathlib.Path):
         site = f"https://www.myblog.example/2026/11/p{i}.html"
         ex.post(FEED, c, TEXT, link=site if i < 10 else "", facets=(site,) if i == 10 else (), clock=1)
         ex.post(ANSWERED, c, TEXT, link=site, clock=2)
-        ex.post(MIXED, c, TEXT, link=f"https://site{i % 4}.example/x", clock=3)
+        if i < 8:
+            # MULTIDUMP: 8 original posts, 6 linked across 6 distinct domains (75% >= 68%), 0 responders -> flagged
+            ex.post(MULTIDUMP, c, TEXT, link=f"https://site{i}.example/x" if i < 6 else "", clock=3)
+        if i < 6:
+            # SHORTENER: 6 original posts, 5 via buff.ly/dlvr.it facets (83% >= 68%), 0 responders -> flagged
+            short_u = f"https://{'buff.ly' if i % 2 == 0 else 'dlvr.it'}/item{i}"
+            ex.post(SHORTENER, c, TEXT, facets=(short_u,) if i < 5 else (), clock=7)
         ex.post(CHATTY, c, TEXT, link=site, clock=4)
         ex.post(OUTLET, c, TEXT, link=site, clock=6)
-        if i < 9:
+        if i < 5:
+            # SHORT: 5 original posts (< MIN_TOP_LEVEL=6) -> never flagged
             ex.post(SHORT, c, TEXT, link=site, clock=5)
-    # FEED: its own replies to others do not count as top-level, and a self-reply is not a responder
+    # FEED: its own replies to others do not count as originals, and a self-reply is not a responder
     ex.post(FEED, base + 3600 * 1_000_000, "reply", reply="at://did:plc:someone/app.bsky.feed.post/3abc", clock=9)
     ex.post(FEED, base + 2 * 3600 * 1_000_000, "thread", reply=f"at://{FEED}/app.bsky.feed.post/3abc", clock=8)
-    # ANSWERED: three different people reply or quote (3 / 12 posts >= 0.05)
+    # ANSWERED: three different people reply or quote (3 / 12 posts = 0.25 >= 0.08)
     for j, who in enumerate(["did:plc:r1", "did:plc:r2", "did:plc:r3"]):
         kw = {"quote": f"at://{ANSWERED}/app.bsky.feed.post/3xyz"} if j == 2 else \
              {"reply": f"at://{ANSWERED}/app.bsky.feed.post/3xyz"}
         ex.post(who, base + j * 60_000_000, "nice", clock=j, **kw)
-    # OUTLET: one person replies five times -> one responder (1 / 12 < 0.05 is false: 0.083) -> kept
+    # OUTLET: one person replies five times -> 1 distinct responder (1 / 12 = 0.0833 >= 0.08) -> kept
     for j in range(5):
         ex.post("did:plc:fan", base + j * 60_000_000, "hm", reply=f"at://{OUTLET}/app.bsky.feed.post/3q{j}", clock=j)
-    # CHATTY: 2 of its posts are replies to others -> 10 top-level... still a feed by links; give it 1 responder
-    # per 10 posts so it is kept
+    # CHATTY: 1 responder on 12 posts (1 / 12 = 0.0833 >= 0.08) -> kept
     ex.post("did:plc:pal", base, "hey", reply=f"at://{CHATTY}/app.bsky.feed.post/3abc", clock=1)
     root = tmp / "export"
     ex.write(root, "2026-11-08", "2026-11-10")
@@ -80,28 +110,29 @@ def run(**kw):
     return S.build(root, pool, "2026-11-10", **{**args, **kw})
 
 
-def test_builder_gates_only_the_unanswered_single_site_feed():
+def test_builder_gates_single_site_and_multi_domain_and_shortener_dumps():
     res = run()
     assert res["code"] == 0, res["error"]
     d = res["detail"]
     i = {x: n for n, x in enumerate(d["dids"])}
     assert d["originals14"][i[FEED]] == 12 and d["linked14"][i[FEED]] == 11 and d["topDomain14"][i[FEED]] == 11
-    assert d["responders14"][i[FEED]] == 0  # the self-reply is not counted
+    assert d["originals14"][i[MULTIDUMP]] == 8 and d["linked14"][i[MULTIDUMP]] == 6 and d["topDomain14"][i[MULTIDUMP]] == 1
+    assert d["originals14"][i[SHORTENER]] == 6 and d["linked14"][i[SHORTENER]] == 5
+    assert d["responders14"][i[FEED]] == 0
     assert d["responders14"][i[ANSWERED]] == 3 and d["responders14"][i[OUTLET]] == 1
-    assert d["topDomain14"][i[MIXED]] == 3
-    assert d["linkFeed"].tolist() == [x == FEED for x in d["dids"]]
-    assert res["signals"]["accounts"][FEED] == {"multiplier": 0.0}
-    for did in (ANSWERED, MIXED, CHATTY, SHORT, OUTLET):
+    flagged_expected = {FEED, MULTIDUMP, SHORTENER}
+    assert d["linkFeed"].tolist() == [x in flagged_expected for x in d["dids"]]
+    for did in flagged_expected:
+        assert res["signals"]["accounts"][did] == {"multiplier": 0.0}
+    for did in (ANSWERED, CHATTY, SHORT, OUTLET):
         assert res["signals"]["accounts"].get(did, {}).get("multiplier") != 0.0
     lf = res["report"]["linkFeed"]
-    assert lf["flagged"]["total"] == 1
-    assert lf["accounts"] == [{"did": FEED, "role": "anchor_creator", "followers": 500, "topLevel": 12, "linked": 11,
-                               "topHost": "myblog.example", "topHostPosts": 11, "responders": 0}]
-    assert res["report"]["output"]["linkFeedZero"] == 1
+    assert lf["flagged"]["total"] == 3
+    assert res["report"]["output"]["linkFeedZero"] == 3
 
 
 def test_builder_stops_when_too_many_look_like_link_feeds():
-    res = run(max_link_feed_share=0.1)  # 1 of 6 = 0.167
+    res = run(max_link_feed_share=0.2)  # 3 of 7 = 0.4286 > 0.2
     assert res["code"] == 4 and res["signals"] is None and "link-feed share" in res["report"]["stopped"]
 
 

@@ -49,6 +49,10 @@ POST_SCHEMA = pa.schema([("did", pa.string()), ("rkey", pa.string()), ("rev", pa
                          ("external_uri", pa.string()), ("facet_links", pa.list_(pa.string()))])
 STATUS_SCHEMA = pa.schema([("did", pa.string()), ("seq", pa.uint64()), ("indexed_at", TS), ("active", pa.uint8()),
                            ("status", pa.string())])
+ENG_SCHEMA = pa.schema([("kind", pa.binary()), ("did", pa.string()), ("rkey", pa.string()), ("rev", pa.uint64()),
+                        ("is_deleted", pa.uint8()), ("seq", pa.uint64()), ("indexed_at", TS),
+                        ("subject_did", pa.string()), ("subject_collection", pa.string()), ("subject_rkey", pa.string()),
+                        ("via_uri", pa.string())])
 
 POOL = ["did:plc:active1", "did:plc:churn", "did:plc:dormant1", "did:plc:deleted", "did:plc:taken", "did:plc:react",
         "did:plc:same", "did:plc:backdated"]
@@ -320,6 +324,119 @@ def test_main_output_shape_and_determinism():
     blob = outs[0][0] + outs[0][1]
     for bad in (b"secret-handle", b"Secret Name", SECRET_TEXT.encode(), b"outsider"):
         assert bad not in blob
+
+
+def test_hygiene_gates_zero_orig_reply_wall_repost_wall_firehose_and_kept_follow():
+    assert S.EVIDENCE_EXPECTED == 3.5
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    ex = Export()
+    ex.rows["engagements"] = {}
+
+    def add_eng(did, create_us, kind=b"repost", clock=1, rev=10, deleted=False):
+        rk = tid(create_us, clock)
+        ex.seq += 1
+        ex.rows["engagements"].setdefault(day_of(create_us), []).append({
+            "kind": kind, "did": did, "rkey": rk, "rev": rev, "is_deleted": int(deleted),
+            "seq": ex.seq, "indexed_at": create_us // 1000, "subject_did": "did:plc:other",
+            "subject_collection": "app.bsky.feed.post", "subject_rkey": "3abc", "via_uri": "",
+        })
+        return rk
+
+    d_clean = "did:plc:hygclean"
+    d_quote_only = "did:plc:hygquoteonly"
+    d_reply_only = "did:plc:hygreplyonly"
+    d_reply_wall = "did:plc:hygreplywall"
+    d_repost_wall = "did:plc:hygrepostwall"
+    d_fire10 = "did:plc:hygfire10"
+    d_fire20 = "did:plc:hygfire20"
+    d_rapid_unfollow = "did:plc:hygunfollow"
+    hyg_pool = [d_clean, d_quote_only, d_reply_only, d_reply_wall, d_repost_wall, d_fire10, d_fire20, d_rapid_unfollow]
+
+    base = T("2026-11-08T01:00:00")
+    # Clean human voice: 4 originals across 2 days (2/day)
+    for j in range(4):
+        ex.post(d_clean, base + j * 3600_000_000, SECRET_TEXT, clock=j + 1)
+        ex.post(d_rapid_unfollow, base + j * 3600_000_000, SECRET_TEXT, clock=j + 1)
+    # Zero originals (only quote posts or only replies) -> multiplier 0
+    for j in range(5):
+        ex.post(d_quote_only, base + j * 3600_000_000, SECRET_TEXT, quote="at://did:plc:z/app.bsky.feed.post/3q", clock=j + 1)
+        ex.post(d_reply_only, base + j * 3600_000_000, SECRET_TEXT, reply="at://did:plc:z/app.bsky.feed.post/3r", clock=j + 1)
+    # Reply-wall: 20 live posts, 17 replies (85% >= 82%) + 3 originals -> multiplier 0
+    for j in range(20):
+        ex.post(
+            d_reply_wall,
+            base + j * 1800_000_000,
+            SECRET_TEXT,
+            reply="at://did:plc:z/app.bsky.feed.post/3r" if j < 17 else "",
+            clock=j + 1,
+        )
+    # Repost-wall: 2 originals + 24 live reposts (92.3% >= 82%, >= 20 reposts, <= 2 originals) + 1 deleted repost + 30 likes
+    for j in range(2):
+        ex.post(d_repost_wall, base + j * 3600_000_000, SECRET_TEXT, clock=j + 1)
+    for j in range(24):
+        add_eng(d_repost_wall, base + j * 900_000_000, kind=b"repost", clock=j + 1)
+    del_rp = add_eng(d_repost_wall, base + 50_000_000, kind=b"repost", clock=30, rev=1)
+    ex.seq += 1
+    ex.rows["engagements"][day_of(base)].append({
+        "kind": b"repost", "did": d_repost_wall, "rkey": del_rp, "rev": 2, "is_deleted": 1,
+        "seq": ex.seq, "indexed_at": (base + 60_000_000) // 1000, "subject_did": "",
+        "subject_collection": "", "subject_rkey": "", "via_uri": "",
+    })
+    for j in range(30):  # likes by d_clean must NOT count as reposts!
+        add_eng(d_clean, base + j * 600_000_000, kind=b"like", clock=j + 1)
+
+    # Firehose posters across a 2-day window (11-08..11-09):
+    # d_fire10: 24 originals in 2 days = 12/day -> damped by 0.30
+    for j in range(24):
+        ex.post(d_fire10, base + j * 1800_000_000, f"{SECRET_TEXT} #{j}", clock=(j % 25) + 1)
+    # d_fire20: 44 originals in 2 days = 22/day -> damped by 0.12
+    for j in range(44):
+        ex.post(d_fire20, base + j * 900_000_000, f"{SECRET_TEXT} #{j}", clock=(j % 25) + 1)
+
+    # Kept-follow sensitivity: with EVIDENCE_EXPECTED = 3.5 (instead of 10.0) and g = 0.25 (6 of 24 removed),
+    # min_eligible = ceil(3.5 / 0.25) = 14 (under old 10.0 it would be 40, hiding d_rapid_unfollow's 15 follows!)
+    f_base = T("2026-11-01T10:00:00")
+    for j in range(15):
+        ex.follow(
+            f"did:plc:uf{j:02d}",
+            d_rapid_unfollow,
+            f_base + j * 60_000_000,
+            j,
+            delete_us=(f_base + 3600_000_000) if j < 6 else None,
+        )
+    for j in range(9):
+        ex.follow(f"did:plc:cf{j:02d}", d_clean, f_base + j * 60_000_000, j)
+
+    root = tmp / "export"
+    ex.write(root, "2026-11-01", "2026-11-09")
+    for d in S.days(dt.date(2026, 11, 8), dt.date(2026, 11, 9)):
+        eng_rows = ex.rows["engagements"].get(d.isoformat(), [])
+        pq.write_table(pa.Table.from_pylist(eng_rows, schema=ENG_SCHEMA), root / d.isoformat() / "engagements.parquet")
+
+    pool = tmp / "pool.json"
+    pool.write_text(json.dumps({
+        "poolVersion": "hyg-pool",
+        "communities": [{"id": "c1", "members": [{"did": d, "role": "anchor_creator", "followers": 1200} for d in hyg_pool]}],
+    }))
+    res = S.build(
+        root, pool, "2026-11-09",
+        activity_days=2, follow_from="2026-11-01", follow_to="2026-11-03", removal_days=3,
+        k=2.0, min_eligible=None, viewer_day_cap=0, max_dormant_share=1.0, max_link_feed_share=1.0, sanity_n=0,
+    )
+    assert res["code"] == 0, res["error"]
+    acc = res["signals"]["accounts"]
+    det = res["detail"]
+    idx = {d: n for n, d in enumerate(det["dids"])}
+
+    assert det["reposts14"][idx[d_repost_wall]] == 24
+    assert det["reposts14"][idx[d_clean]] == 0  # likes ignored
+    for gated_did in (d_quote_only, d_reply_only, d_reply_wall, d_repost_wall):
+        assert acc[gated_did] == {"multiplier": 0.0}, f"expected 0.0 for {gated_did}, got {acc.get(gated_did)}"
+
+    assert acc[d_fire10]["multiplier"] == 0.3
+    assert acc[d_fire20]["multiplier"] == 0.12
+    assert acc[d_rapid_unfollow]["multiplier"] < 0.9, f"expected rapid-unfollow penalty at n=15, got {acc[d_rapid_unfollow]}"
+    assert acc[d_clean].get("multiplier", 1.0) >= 1.0
 
 
 if __name__ == "__main__":

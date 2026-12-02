@@ -1,4 +1,12 @@
 import { readFileSync } from "node:fs";
+import {
+  isPolysemyCollisionForLenses,
+  matchTopicLensesForCommunity,
+  matchTopicLensesForQuery,
+  resolveTopicFeedRecommendations,
+  topicKeywordsForCommunity,
+  type TopicLensSpec,
+} from "./onboarding_topics.ts";
 
 export type CommunityRole =
   | "anchor_creator"
@@ -116,6 +124,47 @@ function tokenize(text: string): string[] {
   return out;
 }
 
+const QUERY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "into", "from", "off", "out", "what", "are", "you", "who", "how",
+  "all", "any", "some", "best", "top", "good", "about", "that", "this",
+]);
+
+const LOW_SIGNAL_QUERY_MODIFIERS = new Set([
+  "news", "fans", "fan", "fandom", "updates", "daily", "shows", "show", "stuff", "things",
+  "people", "accounts", "feed", "feeds", "posts", "community",
+]);
+
+function stemToken(word: string): string {
+  if (/^decor(?:at(?:or|ors|ing|ion|ions))?$/.test(word)) return "decor";
+  if (/^bak(?:e|es|ed|ing|er|ers|ery)$/.test(word)) return "bake";
+  if (/^cook(?:s|ed|ing|book|books)?$/.test(word) && !word.startsWith("cookbook")) return "cook";
+  if (/^garden(?:s|er|ers|ing)?$/.test(word)) return "garden";
+  if (/^beekeep(?:er|ers|ing)?$/.test(word)) return "beekeep";
+  if (/^homestead(?:s|er|ers|ing)?$/.test(word)) return "homestead";
+  if (/^sew(?:s|ing|ist|ists)?$/.test(word)) return "sew";
+  if (/^quilt(?:s|er|ers|ing)?$/.test(word)) return "quilt";
+  if (/^knit(?:s|ter|ters|ting|wear)?$/.test(word)) return "knit";
+  if (/^renovat(?:e|es|ed|ing|ion|ions|or|ors)$/.test(word)) return "renovat";
+  if (word.length >= 6 && word.endsWith("ies")) return `${word.slice(0, -3)}y`;
+  if (word.length >= 5 && word.endsWith("s") && !/(?:ss|us|is)$/.test(word)) return word.slice(0, -1);
+  return word;
+}
+
+export function shouldRecommendOriginalsOnlyForMember(
+  member: Pick<IntelMemberEntry, "recommendedMode" | "role" | "estimatedPostsPerWeek" | "repostShareBps" | "whyPicked">,
+  pace: "calm" | "balanced" | "lively",
+): boolean {
+  if (member.recommendedMode === "originals_only") return true;
+  if (pace === "lively") return false;
+  // On calm & balanced pace, automatically tame reposts for high-cadence (>= 6/day = 42/wk),
+  // scene curators, and link-heavy sharers.
+  if (member.estimatedPostsPerWeek >= 42) return true;
+  if (member.role === "scene_curator") return true;
+  if (member.whyPicked.toLowerCase().includes("articles and links")) return true;
+  if (pace === "calm" && member.repostShareBps >= 2500 && member.estimatedPostsPerWeek > 35) return true;
+  return false;
+}
+
 function ownerDidFromUri(uriOrDid: string): string | null {
   if (uriOrDid.startsWith("did:")) return uriOrDid;
   const m = /^at:\/\/(did:[^/]+)\//.exec(uriOrDid);
@@ -134,6 +183,9 @@ export class S17CatalogEngine {
   private readonly noUnauthDids: Set<string>;
   private readonly highHostilitySet = new Set<string>();
   private readonly docTermCounts: Map<string, number>[];
+  private readonly docPhraseBlobs: string[];
+  private readonly commTopicLenses: TopicLensSpec[][];
+  private readonly topCommByTopicSlug = new Map<string, number>();
   private readonly titleTermSets: Set<string>[];
   private readonly listTagTermSets: Set<string>[];
   private readonly docVectors: Float32Array[];
@@ -148,6 +200,8 @@ export class S17CatalogEngine {
     }
 
     this.docTermCounts = [];
+    this.docPhraseBlobs = [];
+    this.commTopicLenses = [];
     this.titleTermSets = [];
     this.listTagTermSets = [];
     this.docVectors = [];
@@ -156,15 +210,41 @@ export class S17CatalogEngine {
       this.commById.set(comm.communityId, comm);
       this.commIndexById.set(comm.communityId, idx);
 
-      this.titleTermSets.push(new Set(tokenize(comm.title)));
-      this.listTagTermSets.push(new Set(tokenize(comm.curatedListTags.join(" "))));
+      const matchedLenses = matchTopicLensesForCommunity(comm);
+      this.commTopicLenses.push(matchedLenses);
+      for (const lens of matchedLenses) {
+        const prevCid = this.topCommByTopicSlug.get(lens.slug);
+        if (prevCid === undefined) {
+          this.topCommByTopicSlug.set(lens.slug, comm.communityId);
+        } else {
+          const prev = this.commById.get(prevCid);
+          const prevTitleHit = prev ? lens.communityPatterns.some((re) => re.test(prev.title)) : false;
+          const currTitleHit = lens.communityPatterns.some((re) => re.test(comm.title));
+          if (currTitleHit && !prevTitleHit) {
+            this.topCommByTopicSlug.set(lens.slug, comm.communityId);
+          }
+        }
+      }
+      const extraKeywords = topicKeywordsForCommunity(comm);
 
-      // Build hybrid lexical index (title + sceneTitle + description + curatedListTags + searchTerms)
-      const tokens = tokenize(
-        `${comm.title} ${comm.sceneTitle} ${comm.description} ${comm.curatedListTags.join(" ")} ${comm.searchTerms.join(" ")}`,
-      );
+      const titleToks = tokenize(comm.title);
+      this.titleTermSets.push(new Set([...titleToks, ...titleToks.map(stemToken)]));
+      const listToks = tokenize([...comm.curatedListTags, ...extraKeywords].join(" "));
+      this.listTagTermSets.push(new Set([...listToks, ...listToks.map(stemToken)]));
+
+      const fullBlob =
+        `${comm.title} ${comm.sceneTitle} ${comm.description} ` +
+        `${comm.curatedListTags.join(" ")} ${comm.searchTerms.join(" ")} ${extraKeywords.join(" ")}`;
+      this.docPhraseBlobs.push(fullBlob.toLowerCase());
+
+      // Build hybrid lexical index (raw + stemmed tokens)
+      const tokens = tokenize(fullBlob);
       const cnt = new Map<string, number>();
-      for (const t of tokens) cnt.set(t, (cnt.get(t) ?? 0) + 1);
+      for (const t of tokens) {
+        cnt.set(t, (cnt.get(t) ?? 0) + 1);
+        const st = stemToken(t);
+        if (st !== t) cnt.set(st, (cnt.get(st) ?? 0) + 1);
+      }
       this.docTermCounts.push(cnt);
 
       // Decode 256d int8 cent_posts vector and L2-normalize
@@ -280,7 +360,32 @@ export class S17CatalogEngine {
     return true;
   }
 
+  /** Resolve deduplicated canonical Topic Lens `RecommendedFeed` entries for queries and/or communities. */
+  topicFeedsFor(options: {
+    queries?: readonly (string | null | undefined)[];
+    communityIds?: Iterable<number>;
+  }) {
+    const communities: IntelCommunityEntry[] = [];
+    for (const cid of options.communityIds ?? []) {
+      const comm = this.commById.get(cid);
+      if (comm) communities.push(comm);
+    }
+    return resolveTopicFeedRecommendations({
+      queries: options.queries,
+      communities,
+      findTopCommunityForLens: (lens) => this.topCommByTopicSlug.get(lens.slug) ?? null,
+    });
+  }
+
   toCommunitySummary(comm: IntelCommunityEntry, unauthenticated: boolean) {
+    const idx = this.commIndexById.get(comm.communityId);
+    const lensUris = (idx !== undefined ? this.commTopicLenses[idx] ?? [] : []).map((l) => l.uri);
+    const feedUris: string[] = [];
+    for (const uri of [...lensUris, ...comm.feedGeneratorUris]) {
+      if (!feedUris.includes(uri) && this.isUriAllowed(uri, unauthenticated)) {
+        feedUris.push(uri);
+      }
+    }
     return {
       communityId: comm.communityId,
       title: comm.title,
@@ -297,27 +402,34 @@ export class S17CatalogEngine {
       neighborCommunityIds: comm.neighborCommunityIds.filter((nid) => this.commById.has(nid)),
       samplePostUris: comm.samplePostUris.filter((u) => this.isUriAllowed(u, unauthenticated)).slice(0, 6),
       sampleAccountDids: comm.sampleAccountDids.filter((d) => this.isUriAllowed(d, unauthenticated)).slice(0, 6),
-      feedGeneratorUris: comm.feedGeneratorUris.filter((u) => this.isUriAllowed(u, unauthenticated)),
+      feedGeneratorUris: feedUris,
       starterPackUris: comm.starterPackUris.filter((u) => this.isUriAllowed(u, unauthenticated)),
     };
   }
 
   private hybridRankCommunities(query: string): IntelCommunityEntry[] {
     const qLower = query.trim().toLowerCase();
-    const qTokens = tokenize(qLower);
+    const rawTokens = tokenize(qLower);
+    const filteredTokens = rawTokens.filter((t) => !QUERY_STOPWORDS.has(t));
+    const qTokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
     const n = this.bundle.communities.length;
-    if (n === 0 || qTokens.length === 0) return this.bundle.communities;
+    if (n === 0 || !qLower) return this.bundle.communities;
+    if (qTokens.length === 0) return [];
+
+    const queryLenses = matchTopicLensesForQuery(qLower);
+    const queryLensSlugs = new Set(queryLenses.map((l) => l.slug));
+    const hasSpecificNoun = qTokens.some((t) => !LOW_SIGNAL_QUERY_MODIFIERS.has(t));
 
     const df = new Map<string, number>();
     for (const qt of qTokens) {
-      const singular = qt.length >= 5 && qt.endsWith("s") ? qt.slice(0, -1) : null;
+      const stemmed = stemToken(qt);
       let hits = 0;
       for (const d of this.docTermCounts) {
-        if (d.has(qt) || (singular && d.has(singular))) {
+        if (d.has(qt) || (stemmed !== qt && d.has(stemmed))) {
           hits += 1;
         } else if (qt.length >= 4) {
           for (const w of d.keys()) {
-            if (w.startsWith(qt)) {
+            if (w.startsWith(qt) || (stemmed.length >= 4 && w.startsWith(stemmed))) {
               hits += 1;
               break;
             }
@@ -328,35 +440,66 @@ export class S17CatalogEngine {
     }
 
     const lexScores = new Float32Array(n);
+    const suppressed = new Uint8Array(n);
     let maxLex = 0;
     for (let i = 0; i < n; i++) {
       const comm = this.bundle.communities[i]!;
+      if (queryLenses.length > 0 && isPolysemyCollisionForLenses(comm, queryLenses)) {
+        suppressed[i] = 1;
+        lexScores[i] = 0;
+        continue;
+      }
+
       const dCnt = this.docTermCounts[i]!;
       const tSet = this.titleTermSets[i]!;
       const lSet = this.listTagTermSets[i]!;
+      const phraseBlob = this.docPhraseBlobs[i]!;
       let score = 0;
       if (comm.title.toLowerCase().includes(qLower)) score += 10.0;
       else if (comm.sceneTitle.toLowerCase().includes(qLower)) score += 3.5;
+      else if (qLower.includes(" ") && phraseBlob.includes(qLower)) score += 6.5;
 
-      for (const qt of qTokens) {
-        const singular = qt.length >= 5 && qt.endsWith("s") ? qt.slice(0, -1) : null;
-        const idf = Math.log((n + 1.0) / (1.0 + (df.get(qt) ?? 0))) + 1.0;
-        const exact = (dCnt.get(qt) ?? 0) + (singular ? (dCnt.get(singular) ?? 0) : 0);
-        if (tSet.has(qt) || (singular !== null && tSet.has(singular))) {
-          score += idf * 3.6;
+      if (queryLensSlugs.size > 0) {
+        const commLenses = this.commTopicLenses[i] ?? [];
+        if (commLenses.some((l) => queryLensSlugs.has(l.slug))) {
+          score += 9.5;
         }
-        if (lSet.has(qt) || (singular !== null && lSet.has(singular))) {
-          score += idf * 1.6;
+      }
+
+      let matchedCoreToken = false;
+      for (const qt of qTokens) {
+        const isModifier = hasSpecificNoun && LOW_SIGNAL_QUERY_MODIFIERS.has(qt);
+        const modWeight = isModifier ? 0.12 : 1.0;
+        const stemmed = stemToken(qt);
+        const idf = (Math.log((n + 1.0) / (1.0 + (df.get(qt) ?? 0))) + 1.0) * modWeight;
+        const exact = (dCnt.get(qt) ?? 0) + (stemmed !== qt ? (dCnt.get(stemmed) ?? 0) : 0);
+        let tokenHit = false;
+        if (tSet.has(qt) || tSet.has(stemmed)) {
+          score += idf * 3.6;
+          tokenHit = true;
+        }
+        if (lSet.has(qt) || lSet.has(stemmed)) {
+          score += idf * 1.8;
+          tokenHit = true;
         }
         if (exact > 0) {
           score += idf * (1.6 + Math.log1p(exact));
+          tokenHit = true;
         } else if (qt.length >= 4) {
           let prefCount = 0;
           for (const [w, cnt] of dCnt) {
-            if (w.startsWith(qt)) prefCount += cnt;
+            if (w.startsWith(qt) || (stemmed.length >= 4 && w.startsWith(stemmed))) prefCount += cnt;
           }
-          if (prefCount > 0) score += idf * 0.75;
+          if (prefCount > 0) {
+            score += idf * 0.75;
+            tokenHit = true;
+          }
         }
+        if (tokenHit && !isModifier) matchedCoreToken = true;
+      }
+      // If the query has a specific noun (e.g. "chicken news") and ONLY the modifier ("news") hit, discard!
+      if (hasSpecificNoun && !matchedCoreToken && score < 9.0) {
+        score = 0;
       }
       lexScores[i] = score;
       if (score > maxLex) maxLex = score;
@@ -367,12 +510,13 @@ export class S17CatalogEngine {
     // Semantic centroid neighborhood propagation from top-5 lexical seeds
     const indices = Array.from({ length: n }, (_, i) => i);
     indices.sort((a, b) => lexScores[b]! - lexScores[a]!);
-    const seedIdx = indices.slice(0, 5).filter((i) => lexScores[i]! > 0);
+    const seedIdx = indices.slice(0, 5).filter((i) => lexScores[i]! >= 0.35 * maxLex);
     let seedSum = 0;
     for (const si of seedIdx) seedSum += lexScores[si]!;
 
     const finalScores = new Float32Array(n);
     for (let i = 0; i < n; i++) {
+      if (suppressed[i] === 1) continue;
       let sem = 0;
       if (seedSum > 1e-6) {
         const vi = this.docVectors[i]!;
@@ -380,13 +524,13 @@ export class S17CatalogEngine {
           const vs = this.docVectors[si]!;
           let dot = 0;
           for (let d = 0; d < 256; d++) dot += vi[d]! * vs[d]!;
-          if (dot > 0.35) {
+          if (dot > 0.38) {
             sem += (lexScores[si]! / seedSum) * dot;
           }
         }
       }
-      const boost = sem * maxLex * 0.35;
-      const raw = lexScores[i]! + (boost > 0.15 * maxLex ? boost : 0);
+      const boost = sem * maxLex * 0.32;
+      const raw = lexScores[i]! + (boost > 0.16 * maxLex ? boost : 0);
       finalScores[i] = raw > 0 ? raw + 1e-4 * Math.log1p(this.bundle.communities[i]!.eligibleCount) : 0;
     }
 
@@ -420,12 +564,17 @@ export class S17CatalogEngine {
     const slice = list.slice(offset, offset + limit);
     const nextCursor = offset + slice.length < list.length ? String(offset + slice.length) : undefined;
 
+    const topicFeeds = params.q && params.q.trim().length > 0
+      ? this.topicFeedsFor({ queries: [params.q], communityIds: slice.slice(0, 5).map((c) => c.communityId) })
+      : [];
+
     return {
       catalogVersion: this.bundle.catalogVersion,
       totalCount: list.length,
       ...(nextCursor ? { cursor: nextCursor } : {}),
       scenes: this.bundle.scenes,
       communities: slice.map((c) => this.toCommunitySummary(c, params.unauthenticated)),
+      ...(topicFeeds.length > 0 ? { topicFeeds } : {}),
     };
   }
 
@@ -540,12 +689,18 @@ export class S17CatalogEngine {
       }
     }
 
+    const featuredSlice = featuredRaw.slice(0, limit);
+    const topicFeeds = params.q && params.q.trim().length > 0
+      ? this.topicFeedsFor({ queries: [params.q], communityIds: featuredSlice.slice(0, 5).map((c) => c.communityId) })
+      : [];
+
     return {
       catalogVersion: this.bundle.catalogVersion,
       totalCommunities: this.bundle.communities.length,
       scenes: this.bundle.scenes,
-      featuredCommunities: featuredRaw.slice(0, limit).map((c) => this.toCommunitySummary(c, params.unauthenticated)),
+      featuredCommunities: featuredSlice.map((c) => this.toCommunitySummary(c, params.unauthenticated)),
       warmStartCommunities,
+      ...(topicFeeds.length > 0 ? { topicFeeds } : {}),
     };
   }
 
@@ -607,8 +762,9 @@ export class S17CatalogEngine {
 
   private computePosteriorWeights(
     selections: CommunitySelectionInput[],
-    swipes: CalibrationSwipeAnswerInput[] = [],
-    seedFollowDids: string[] = [],
+    swipes: CalibrationSwipeAnswerInput[],
+    seedFollowDids: string[],
+    allowDefaultScenes: boolean,
   ): Map<number, number> {
     const weights = new Map<number, number>();
     const add = (cid: number, delta: number) => {
@@ -650,8 +806,8 @@ export class S17CatalogEngine {
       }
     }
 
-    // Fallback if user selected nothing or zeroed everything
-    if ([...weights.values()].every((v) => v <= 0.05)) {
+    // Offer starting scenes when the viewer left search empty.
+    if (allowDefaultScenes && [...weights.values()].every((v) => v <= 0.05)) {
       for (const c of this.bundle.communities.slice(0, 4)) {
         weights.set(c.communityId, 1.0);
       }
@@ -667,6 +823,8 @@ export class S17CatalogEngine {
     pinnedDids?: string[];
     excludedDids?: string[];
     seedFollowDids?: string[];
+    queries?: string[];
+    q?: string | null;
     unauthenticated: boolean;
   }) {
     const t0 = performance.now();
@@ -679,10 +837,21 @@ export class S17CatalogEngine {
       ...(params.seedFollowDids ?? []),
     ]);
 
+    const queryList = [...(params.queries ?? []), params.q ?? ""].map((query) => query.trim()).filter(Boolean);
+    const allowDefaultScenes = queryList.length === 0;
+    const effectiveSelections =
+      params.selections.length > 0 || allowDefaultScenes
+        ? params.selections
+        : queryList
+            .flatMap((qStr) => this.hybridRankCommunities(qStr).slice(0, 2))
+            .slice(0, 4)
+            .map((c) => ({ communityId: c.communityId, weight: 1 }));
+
     const weights = this.computePosteriorWeights(
-      params.selections,
+      effectiveSelections,
       params.swipes ?? [],
-      params.seedFollowDids ?? [],
+      allowDefaultScenes || effectiveSelections.length > 0 ? params.seedFollowDids ?? [] : [],
+      allowDefaultScenes,
     );
     const rankedComms = [...weights.entries()]
       .filter(([, w]) => w > 0.05)
@@ -741,7 +910,7 @@ export class S17CatalogEngine {
       commCounts.set(found.comm.communityId, (commCounts.get(found.comm.communityId) ?? 0) + 1);
       roleCounts.set(found.member.role, (roleCounts.get(found.member.role) ?? 0) + 1);
       selectedCids.add(found.comm.communityId);
-      const hideReposts = repostTamer && found.member.recommendedMode === "originals_only";
+      const hideReposts = repostTamer && shouldRecommendOriginalsOnlyForMember(found.member, pace);
       selected.push({ comm: found.comm, member: found.member, hideReposts });
     }
 
@@ -773,7 +942,7 @@ export class S17CatalogEngine {
         const deficit = Math.max(0.0, (desired - (roleCounts.get(role) ?? 0)) / Math.max(desired, 1.0));
         const roleBonus = lambdaRole * cand.commWeight * deficit;
 
-        const hideRp = repostTamer && cand.member.recommendedMode === "originals_only";
+        const hideRp = repostTamer && shouldRecommendOriginalsOnlyForMember(cand.member, pace);
         const effPpw =
           cand.member.estimatedPostsPerWeek *
           (hideRp ? 1.0 - 0.85 * (cand.member.repostShareBps / 10000.0) : 1.0);
@@ -792,7 +961,7 @@ export class S17CatalogEngine {
       commCounts.set(chosen.comm.communityId, (commCounts.get(chosen.comm.communityId) ?? 0) + 1);
       roleCounts.set(chosen.member.role, (roleCounts.get(chosen.member.role) ?? 0) + 1);
       selectedCids.add(chosen.comm.communityId);
-      const hideReposts = repostTamer && chosen.member.recommendedMode === "originals_only";
+      const hideReposts = repostTamer && shouldRecommendOriginalsOnlyForMember(chosen.member, pace);
       selected.push({ comm: chosen.comm, member: chosen.member, hideReposts });
     }
 
@@ -808,6 +977,7 @@ export class S17CatalogEngine {
         role: member.role,
         deliveryMode: hideReposts ? ("originals_only" as const) : ("follow_all" as const),
         hideReposts,
+        recommendOriginalsOnly: shouldRecommendOriginalsOnlyForMember(member, pace),
         whyPicked: member.whyPicked,
         estimatedPostsPerWeek: member.estimatedPostsPerWeek,
         ...(samplePostUri ? { samplePostUri } : {}),
@@ -815,11 +985,26 @@ export class S17CatalogEngine {
     });
 
     // Feeds, starter packs and harmonious neighbours for the scenes the lineup covers
-    const { feeds, starterPacks, harmoniousNeighbors } = this.auxiliaryFor(
+    const { feeds: rawFeeds, starterPacks, harmoniousNeighbors } = this.auxiliaryFor(
       rankedComms.map(([cid]) => cid),
       selectedCids,
       params.unauthenticated,
     );
+    const topicFeeds = this.topicFeedsFor({
+      queries: queryList,
+      communityIds: [
+        ...effectiveSelections.map((s) => s.communityId),
+        ...selectedCids,
+      ],
+    });
+    const seenFeedUris = new Set<string>();
+    const feeds: { uri: string; communityId: number; communityTitle: string }[] = [];
+    for (const f of [...topicFeeds, ...rawFeeds]) {
+      if (seenFeedUris.has(f.uri)) continue;
+      seenFeedUris.add(f.uri);
+      feeds.push(f);
+      if (feeds.length >= 8) break;
+    }
 
     const estimatedDailyPosts = Math.round(
       selected.reduce((sum, { member, hideReposts }) => {
@@ -857,6 +1042,8 @@ export class S17CatalogEngine {
     swipes?: CalibrationSwipeAnswerInput[];
     controls?: BundleControlsInput;
     limit?: number;
+    queries?: string[];
+    q?: string | null;
     unauthenticated: boolean;
   }) {
     const solved = this.solveBundle({
@@ -864,6 +1051,8 @@ export class S17CatalogEngine {
       swipes: params.swipes,
       controls: params.controls,
       targetSize: 24,
+      queries: params.queries,
+      q: params.q,
       unauthenticated: params.unauthenticated,
     });
 

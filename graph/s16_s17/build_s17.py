@@ -31,9 +31,11 @@ import os
 import pathlib
 import pickle
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -52,6 +54,15 @@ from feed_screen import unattended_feed_reason  # noqa: E402
 
 MAX_JSON_BYTES = 2_097_152
 BUNDLE_DEFAULT = 25
+MIN_BOUTIQUE_ELIG = 10
+MIN_BOUTIQUE_STAGE_A = 6
+MIN_STRAY_LIST_Y3_OWNERS = 3
+BOUTIQUE_COMMUNITY_TYPES = {
+    "topical_scene",
+    "fandom",
+    "professional_or_academic",
+    "regional_or_local",
+}
 POP_LIMIT = 500_000
 POP_MAX = 2
 SUP_MAX = 2
@@ -554,8 +565,11 @@ def load_parsed_topic_lists(
                 seen_owner_set.add((owner, sig_b))
                 parsed.append((owner, nm, tuple(pids)))
 
-    with open(cache_p, "wb") as fh:
-        pickle.dump(parsed, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
+        tmp_cache = pathlib.Path(tmp_dir) / cache_p.name
+        with tmp_cache.open("wb") as fh:
+            pickle.dump(parsed, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp_cache.replace(cache_p)
     return parsed
 
 
@@ -611,6 +625,105 @@ def trimmed_unit_centroid(mat: np.ndarray, trim_q: float = 0.15) -> tuple[np.nda
             c2 = l2_norm_mat(mat[keep].mean(axis=0))
             return c2.astype(np.float32), float((mat[keep] @ c2).mean())
     return c1.astype(np.float32), float(sims1.mean())
+
+
+def augment_card_centroids_npz(
+    c_npz_data: dict[str, np.ndarray],
+    canon_cids: list[int],
+    *,
+    cp_canon: np.ndarray,
+    cf_canon: np.ndarray,
+    ct_canon: np.ndarray,
+    ctext_canon: np.ndarray | None = None,
+    cohp_canon: np.ndarray | None = None,
+    cohf_canon: np.ndarray | None = None,
+    coht_canon: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Extend a loaded `card_centroids.npz` dict with newly rescued canonical communities while
+    preserving every existing archive array (`coh_posts`, `coh_t1`, `coh_fused`, `cent_text_posts`,
+    `mu_text_posts`, etc.) so downstream tools and reruns never lose fields or shapes."""
+    orig_cids = c_npz_data["cids"].astype(np.int32)
+    n_orig = int(orig_cids.shape[0])
+    seen = set(orig_cids.tolist())
+    added_indices: list[int] = []
+    added_cids: list[int] = []
+    for idx_c, c_can in enumerate(canon_cids):
+        if int(c_can) not in seen:
+            seen.add(int(c_can))
+            added_indices.append(idx_c)
+            added_cids.append(int(c_can))
+
+    if not added_indices:
+        return {k: np.array(v, copy=True) for k, v in c_npz_data.items()}
+
+    idx_arr = np.asarray(added_indices, dtype=np.int64)
+    n_add = len(added_indices)
+    ctext_src = ctext_canon if ctext_canon is not None else cp_canon
+    cohp_src = cohp_canon if cohp_canon is not None else np.full(len(canon_cids), 0.65, dtype=np.float32)
+    cohf_src = cohf_canon if cohf_canon is not None else cohp_src
+    coht_src = coht_canon if coht_canon is not None else np.full(len(canon_cids), 0.65, dtype=np.float32)
+
+    known_ext: dict[str, np.ndarray] = {
+        "cids": np.asarray(added_cids, dtype=orig_cids.dtype),
+        "cent_posts": cp_canon[idx_arr],
+        "cent_fused": cf_canon[idx_arr],
+        "cent_t1": ct_canon[idx_arr],
+        "cent_text_posts": ctext_src[idx_arr],
+        "coh_posts": cohp_src[idx_arr],
+        "coh_fused": cohf_src[idx_arr],
+        "coh_t1": coht_src[idx_arr],
+    }
+
+    out: dict[str, np.ndarray] = {}
+    for key, arr in c_npz_data.items():
+        if key in known_ext and arr.ndim >= 1 and arr.shape[0] == n_orig:
+            ext = known_ext[key].astype(arr.dtype, copy=False)
+            out[key] = np.concatenate([arr, ext], axis=0)
+        elif not key.startswith("mu_") and arr.ndim >= 1 and arr.shape[0] == n_orig:
+            pad = np.zeros((n_add, *arr.shape[1:]), dtype=arr.dtype)
+            out[key] = np.concatenate([arr, pad], axis=0)
+        else:
+            out[key] = np.array(arr, copy=True)
+    return out
+
+
+def prepare_inputs_cache(
+    inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Seed a private output cache without giving its writers access to the input cache."""
+    out_dir = out_dir_raw.expanduser().resolve()
+    inputs_dir = inputs_dir_raw.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Older builds could leave links into an input directory that is no
+    # longer selected. Make their contents private before any cache writer runs.
+    seeds = {entry.name: entry for entry in cache_dir.iterdir() if entry.is_symlink()}
+    input_cache = inputs_dir / "cache"
+    if input_cache != cache_dir and input_cache.is_dir():
+        seeds.update({entry.name: entry for entry in input_cache.iterdir() if entry.is_file()})
+    for name, source in seeds.items():
+        destination = cache_dir / name
+        if destination.exists() and not destination.is_symlink():
+            continue
+        if not source.is_file():
+            if destination.is_symlink():
+                destination.unlink(missing_ok=True)
+            continue
+        with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
+            tmp_cache = pathlib.Path(tmp_dir) / name
+            shutil.copyfile(source, tmp_cache)
+            tmp_cache.replace(destination)
+    return inputs_dir, out_dir, cache_dir
+
+
+def write_serving_card_centroids(out_dir: pathlib.Path, centroids: dict[str, np.ndarray]) -> None:
+    """Publish serving centroids while preserving the audit archive for later builds."""
+    target = out_dir / "card_centroids_serving.npz"
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp_dir:
+        tmp_npz = pathlib.Path(tmp_dir) / target.name
+        np.savez(tmp_npz, **centroids)
+        tmp_npz.replace(target)
 
 
 def deep_pool_pids(
@@ -723,13 +836,67 @@ def expand_handle(s: str) -> str:
     return s
 
 
-def load_comparator_cached(out_dir: pathlib.Path, live_ok_map: dict[str, dict], safety_excl: set[str]) -> dict:
-    comp_path = out_dir / "comparator.json"
-    if comp_path.exists():
-        try:
-            return json.loads(comp_path.read_text())
-        except Exception:
-            pass
+def is_boutique_eligible_card(
+    comm_type: str,
+    onb_fit: str,
+    conf_lvl: str,
+    opus_classes: set[str],
+    strict_registered_only: bool,
+    lang: str = "en",
+) -> bool:
+    """Whether a clean, cohesive mainstream/lifestyle/fandom scene qualifies as a boutique card (>=10 eligible)."""
+    if strict_registered_only:
+        return False
+    norm_lang = (lang or "en").strip().lower()
+    return (
+        not opus_classes
+        and onb_fit in ("good", "ok")
+        and conf_lvl in ("high", "medium")
+        and comm_type in BOUTIQUE_COMMUNITY_TYPES
+        and norm_lang in ("en", "multi")
+    )
+
+
+def list_y3_keyword_classes(
+    a_pairs: list[tuple[str, int]] | list[list],
+    all_pairs: list[tuple[str, int]],
+    opus_classes: set[str],
+    strict_registered_only: bool,
+    extra_ln_pairs: list[list] | list[tuple[str, int]] = (),
+) -> set[str]:
+    """Return Y3 keyword classes triggered by community curated list names.
+
+    Adult and likely_minors hits are zero-tolerance (`k >= 1`). For all other Y3 classes (`politics`,
+    `health`, `news`, `ethnicity_nationality`, `religion`, `sexuality_gender`), when Opus sensitivity is
+    empty (`not opus_classes`) and not `--strict-registered-only`, require `k >= 3` independent list owners
+    so a single stray list name does not exclude clean lifestyle, architecture, gardening, or TV scenes.
+    """
+    require_k3 = (not strict_registered_only) and (not opus_classes)
+    hits: set[str] = set()
+    for nm, k_raw in list(a_pairs[:6]) + list(all_pairs[:6]) + list(extra_ln_pairs):
+        k = int(k_raw)
+        for cls in s6_kw.classes(str(nm)):
+            norm_cls = cls.replace("/", "_").replace("-", "_")
+            if (not require_k3) or norm_cls in ("adult", "likely_minors") or k >= MIN_STRAY_LIST_Y3_OWNERS:
+                hits.add(norm_cls)
+    return hits
+
+
+def load_comparator_cached(
+    out_dir: pathlib.Path,
+    live_ok_map: dict[str, dict],
+    safety_excl: set[str],
+    inputs_dir: pathlib.Path | None = None,
+) -> dict:
+    for cand_dir in (out_dir, inputs_dir):
+        if cand_dir is None:
+            continue
+        comp_path = cand_dir / "comparator.json"
+        if comp_path.exists():
+            try:
+                return json.loads(comp_path.read_text())
+            except Exception:
+                pass
     url = "https://public.api.bsky.app/xrpc/app.bsky.unspecced.getSuggestedOnboardingUsers?limit=25"
     req = urllib.request.Request(url, headers={"User-Agent": "catbird-s17-harness/2.0", "Accept": "application/json"})
     checked_at = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -794,12 +961,22 @@ def load_comparator_cached(out_dir: pathlib.Path, live_ok_map: dict[str, dict], 
         }
 
 
-def collect_raw_response_hashes(lake: pathlib.Path, s5_dir: pathlib.Path, out_dir: pathlib.Path) -> tuple[list[str], str]:
-    existing = out_dir / "raw_response_hashes.txt"
+def collect_raw_response_hashes(
+    lake: pathlib.Path,
+    s5_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    inputs_dir: pathlib.Path | None = None,
+) -> tuple[list[str], str]:
     hashes: list[str] = []
-    if existing.exists():
-        with open(existing) as fh:
-            hashes = [ln.strip() for ln in fh if ln.strip()]
+    for cand_dir in (out_dir, inputs_dir):
+        if cand_dir is None:
+            continue
+        existing = cand_dir / "raw_response_hashes.txt"
+        if existing.exists():
+            with open(existing) as fh:
+                hashes = [ln.strip() for ln in fh if ln.strip()]
+            if hashes:
+                break
     if not hashes:
         s6_hashes = lake / "s6-picker-20261028/raw_response_hashes.txt"
         if s6_hashes.exists():
@@ -829,6 +1006,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(lake / "s17-picker-v1-20261030"))
     ap.add_argument(
+        "--inputs-dir",
+        default=None,
+        help="Read existing S17 input artifacts (candidate_signals.parquet, card_centroids.npz, author_feeds.sqlite, "
+        "manual_overrides.json, comparator.json, cache/) from this directory without mutating it.",
+    )
+    ap.add_argument(
         "--strict-registered-only",
         action="store_true",
         help="Disable provisional S17 rev-2/rev-3 safety, embedding, and live-feed curation rules.",
@@ -841,10 +1024,15 @@ def main() -> None:
         "(the top 25 verbatim, then deeper eligible accounts by effective score). 0 = off; no other output changes.",
     )
     args = ap.parse_args()
-    out_dir = pathlib.Path(args.out).expanduser()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = out_dir / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    raw_out = pathlib.Path(args.out)
+    raw_in = pathlib.Path(args.inputs_dir) if args.inputs_dir else raw_out
+    inputs_dir, out_dir, cache_dir = prepare_inputs_cache(raw_in, raw_out)
+
+    def resolve_input_file(filename: str) -> pathlib.Path:
+        cand = out_dir / filename
+        if cand.exists():
+            return cand
+        return inputs_dir / filename
 
     cand5_dir = lake / "s3/matched/cand5-full-matched"
     s5_dir = lake / "s5-sweep-20261030"
@@ -871,7 +1059,7 @@ def main() -> None:
         sys.exit(f"ABORT: S5 controls not all True: {controls_map}")
 
     # Load optional manual overrides from Inspector UI
-    overrides_path = out_dir / "manual_overrides.json"
+    overrides_path = resolve_input_file("manual_overrides.json")
     manual_excl_dids: dict[str, str] = {}
     manual_excl_cids: dict[int, str] = {}
     manual_approved_dids: set[str] = set()
@@ -1029,6 +1217,7 @@ def main() -> None:
 
     _a_owners, a_names = s6_in.a_lists(cache_dir, home_by_did)
     all_names = s6_in.all_list_names()
+    all_names_counts = s6_in.all_list_names_with_counts()
 
     # Determine Y3-sensitive community set across ALL cand5 communities (used both for card filtering and Y3-bleed interloper check)
     y3_comm_set: set[int] = set()
@@ -1037,12 +1226,15 @@ def main() -> None:
         c = int(r["community"])
         cl = claude_c.get(c) or {}
         cx = claude_comm_extra.get(c) or {}
-        a_top = [n for n, _k in a_names.get(c, [])]
         opus_label = (cl.get("label") or cx.get("label") or "").strip()
         label_native = (cx.get("label_native") or "").strip()
-        names_screened = a_top[:6] + all_names.get(c, [])[:6]
-        kw_classes = {k.replace("/", "_").replace("-", "_") for nm in names_screened for k in s6_kw.classes(nm)}
         opus_classes = {s.replace("/", "_").replace("-", "_") for s in (cl.get("sensitivity") or []) if s and s != "none"}
+        kw_classes = list_y3_keyword_classes(
+            a_names.get(c, []),
+            all_names_counts.get(c, []),
+            opus_classes,
+            args.strict_registered_only,
+        )
         opus_lbl_kw = (
             {
                 k.replace("/", "_").replace("-", "_")
@@ -1061,7 +1253,7 @@ def main() -> None:
 
     # Load S17 rev 3 candidate_signals.parquet + card_centroids.npz + author_feeds.sqlite
     sig_by_pid: dict[int, dict] = {}
-    sig_pq_path = out_dir / "candidate_signals.parquet"
+    sig_pq_path = resolve_input_file("candidate_signals.parquet")
     if sig_pq_path.exists():
         ts = pq.read_table(sig_pq_path)
         for row_s in ts.to_pylist():
@@ -1069,15 +1261,17 @@ def main() -> None:
 
     card_coh_map: dict[int, tuple[float, float]] = {}
     c_npz_data: dict[str, np.ndarray] = {}
-    cent_npz_path = out_dir / "card_centroids.npz"
+    cent_npz_path = inputs_dir / "card_centroids.npz"
+    if not cent_npz_path.exists():
+        cent_npz_path = out_dir / cent_npz_path.name
     if cent_npz_path.exists():
-        c_npz = np.load(cent_npz_path)
-        c_npz_data = {k: c_npz[k] for k in c_npz.files}
-        for ci, cp, ct in zip(c_npz["cids"].tolist(), c_npz["coh_posts"].tolist(), c_npz["coh_t1"].tolist()):
+        with np.load(cent_npz_path) as c_npz:
+            c_npz_data = {k: c_npz[k] for k in c_npz.files}
+        for ci, cp, ct in zip(c_npz_data["cids"], c_npz_data["coh_posts"], c_npz_data["coh_t1"]):
             card_coh_map[int(ci)] = (round(float(cp), 4), round(float(ct), 4))
 
     live_feed_by_did: dict[str, dict] = {}
-    af_db_path = out_dir / "author_feeds.sqlite"
+    af_db_path = resolve_input_file("author_feeds.sqlite")
     if af_db_path.exists():
         conn = sqlite3.connect(str(af_db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
@@ -1312,7 +1506,13 @@ def main() -> None:
                 continue
             elig_pids.append(p_i)
 
-        if len(elig_pids) < BUNDLE_DEFAULT:
+        comm_lang = (cl.get("primary_language") or "en").strip() or "en"
+        opus_classes_c = {s.replace("/", "_").replace("-", "_") for s in (cl.get("sensitivity") or []) if s and s != "none"}
+        is_boutique = card_would_keep and is_boutique_eligible_card(
+            comm_type, onb_fit, conf_lvl, opus_classes_c, args.strict_registered_only, comm_lang
+        )
+        min_stage_a = MIN_BOUTIQUE_STAGE_A if is_boutique else BUNDLE_DEFAULT
+        if len(elig_pids) < min_stage_a:
             excluded_cards["lt25_eligible"].append(c)
             continue
 
@@ -1368,6 +1568,7 @@ def main() -> None:
                 "community_type": comm_type,
                 "onboarding_fit": onb_fit,
                 "confidence": conf_lvl,
+                "is_boutique": is_boutique,
                 "native_elig_pids": elig_pids,
             }
         )
@@ -1477,6 +1678,20 @@ def main() -> None:
         sub_counts = p_npz["mm_counts"][sub_mask].astype(np.int32)
         mm_fused_raw = l2_norm_mat(p_npz["mm_fused"][sub_mask].astype(np.float32))
         mm_posts_raw = l2_norm_mat(p_npz["mm_posts"][sub_mask].astype(np.float32))
+        has_text_posts = ("text_pids" in p_npz.files) and ("text_posts" in p_npz.files) and ("mu_text_posts" in c_npz_data)
+        if has_text_posts:
+            tp_pids_all = p_npz["text_pids"].astype(np.int64)
+            tp_mask = s13_elig[tp_pids_all]
+            tp_pids = tp_pids_all[tp_mask]
+            tp_counts = p_npz["text_counts"][tp_mask].astype(np.int32)
+            tp_raw = l2_norm_mat(p_npz["text_posts"][tp_mask].astype(np.float32))
+            tp_c = l2_norm_mat(tp_raw - c_npz_data["mu_text_posts"].astype(np.float32)[None, :]).astype(np.float32)
+            pid_to_tp = {int(p): idx for idx, p in enumerate(tp_pids.tolist())}
+            del tp_raw
+        else:
+            tp_c = None
+            tp_counts = None
+            pid_to_tp = {}
         del p_npz
 
         mu_fused_g = c_npz_data["mu_fused"].astype(np.float32)
@@ -1509,10 +1724,22 @@ def main() -> None:
         canon_idx_map = {c: idx for idx, c in enumerate(canon_cids)}
         n_can = len(canon_cids)
 
-        def build_canon_centroids(cards_list: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            cp = np.zeros((len(cards_list), 256), dtype=np.float32)
-            cf_m = np.zeros((len(cards_list), 256), dtype=np.float32)
-            ct = np.zeros((len(cards_list), 256), dtype=np.float32)
+        cent_text_all = c_npz_data["cent_text_posts"].astype(np.float32) if "cent_text_posts" in c_npz_data else cent_posts_all
+        coh_posts_all = c_npz_data["coh_posts"].astype(np.float32) if "coh_posts" in c_npz_data else None
+        coh_fused_all = c_npz_data["coh_fused"].astype(np.float32) if "coh_fused" in c_npz_data else None
+        coh_t1_all = c_npz_data["coh_t1"].astype(np.float32) if "coh_t1" in c_npz_data else None
+
+        def build_canon_centroids(
+            cards_list: list[dict],
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            n_cards = len(cards_list)
+            cp = np.zeros((n_cards, 256), dtype=np.float32)
+            cf_m = np.zeros((n_cards, 256), dtype=np.float32)
+            ct = np.zeros((n_cards, 256), dtype=np.float32)
+            ctext = np.zeros((n_cards, 256), dtype=np.float32)
+            cohp = np.full(n_cards, 0.65, dtype=np.float32)
+            cohf = np.full(n_cards, 0.65, dtype=np.float32)
+            coht = np.full(n_cards, 0.65, dtype=np.float32)
             for idx_c, cd_item in enumerate(cards_list):
                 c_id = cd_item["community"]
                 r_idxs = [
@@ -1521,17 +1748,36 @@ def main() -> None:
                     if p in pid_to_sub and int(sub_counts[pid_to_sub[p]]) >= 3
                 ]
                 if len(r_idxs) >= 5:
-                    cp[idx_c], _ = trimmed_unit_centroid(mm_posts_c[r_idxs])
-                    cf_m[idx_c], _ = trimmed_unit_centroid(mm_fused_c[r_idxs])
-                    ct[idx_c], _ = trimmed_unit_centroid(t1_c[r_idxs])
+                    cp[idx_c], cohp[idx_c] = trimmed_unit_centroid(mm_posts_c[r_idxs])
+                    cf_m[idx_c], cohf[idx_c] = trimmed_unit_centroid(mm_fused_c[r_idxs])
+                    ct[idx_c], coht[idx_c] = trimmed_unit_centroid(t1_c[r_idxs])
+                    if tp_c is not None and tp_counts is not None:
+                        tp_idxs = [
+                            pid_to_tp[p]
+                            for p in cd_item["native_elig_pids"]
+                            if p in pid_to_tp and int(tp_counts[pid_to_tp[p]]) >= 3
+                        ]
+                        if len(tp_idxs) >= 5:
+                            ctext[idx_c], _ = trimmed_unit_centroid(tp_c[tp_idxs])
+                        else:
+                            ctext[idx_c] = cp[idx_c]
+                    else:
+                        ctext[idx_c] = cp[idx_c]
                 elif c_id in cid_to_cidx:
                     gi = cid_to_cidx[c_id]
                     cp[idx_c] = cent_posts_all[gi]
                     cf_m[idx_c] = cent_fused_all[gi]
                     ct[idx_c] = cent_t1_all[gi]
-            return cp, cf_m, ct
+                    ctext[idx_c] = cent_text_all[gi]
+                    if coh_posts_all is not None:
+                        cohp[idx_c] = coh_posts_all[gi]
+                    if coh_fused_all is not None:
+                        cohf[idx_c] = coh_fused_all[gi]
+                    if coh_t1_all is not None:
+                        coht[idx_c] = coh_t1_all[gi]
+            return cp, cf_m, ct, ctext, cohp, cohf, coht
 
-        Cp_canon, Cf_canon, Ct_canon = build_canon_centroids(canon_cards)
+        Cp_canon, Cf_canon, Ct_canon, Ctext_canon, Cohp_canon, Cohf_canon, Coht_canon = build_canon_centroids(canon_cards)
 
         # Pass-2 Native Interloper Check against canonical centroids (2 iterations so post-trim drift cannot leave <0.14)
         all_cids_arr = c_npz_data["cids"].astype(np.int32)
@@ -1567,7 +1813,7 @@ def main() -> None:
                 cd_item["native_elig_pids"] = kept_p
             if not any_evicted:
                 break
-            Cp_canon, Cf_canon, Ct_canon = build_canon_centroids(canon_cards)
+            Cp_canon, Cf_canon, Ct_canon, Ctext_canon, Cohp_canon, Cohf_canon, Coht_canon = build_canon_centroids(canon_cards)
 
         native_pid_to_canon: dict[int, int] = {}
         for cd_item in canon_cards:
@@ -1596,9 +1842,15 @@ def main() -> None:
             lbl_nh = (cl_nh.get("label") or cx_nh.get("label") or "").strip()
             desc_nh = (cx_nh.get("description") or "").strip()
             ctype_nh = (cx_nh.get("community_type") or "").strip()
+            blob_nh = f"{lbl_nh} :: {desc_nh}"
+            is_seller_topical = (
+                ctype_nh == "topical_scene"
+                and "prints and photography sellers" in blob_nh.lower()
+                and "bot" not in blob_nh.lower()
+            )
             if (
                 ctype_nh == "spam_or_commercial"
-                or RE_NON_ORGANIC_CARD.search(f"{lbl_nh} :: {desc_nh}")
+                or (RE_NON_ORGANIC_CARD.search(blob_nh) and not is_seller_topical)
                 or "gimmick" in lbl_nh.lower()
             ):
                 non_organic_home_cids.add(c_nh)
@@ -1630,6 +1882,15 @@ def main() -> None:
             pool_pids.append(p_i)
 
         # Chunked multi-signal scoring & global 4,306-community + Y3 guardrail verification
+        canon_native_counts = {cd_item["community"]: len(cd_item["native_elig_pids"]) for cd_item in canon_cards}
+        under_min_boutique_cis = np.array(
+            [
+                idx_c
+                for idx_c, cd_item in enumerate(canon_cards)
+                if cd_item.get("is_boutique") and len(cd_item["native_elig_pids"]) < MIN_BOUTIQUE_ELIG
+            ],
+            dtype=np.int32,
+        )
         chunk_sz = 4096
         for start_i in range(0, len(pool_pids), chunk_sz):
             batch_p = pool_pids[start_i : start_i + chunk_sz]
@@ -1645,6 +1906,11 @@ def main() -> None:
             hy3_max_arr = (Vp @ Cp_hard_y3.T).max(axis=1) if len(Cp_hard_y3) > 0 else np.full(len(batch_p), -1.0, dtype=np.float32)
 
             comp_mat = 0.45 * sp_mat + 0.20 * sf_mat + 0.22 * t1_mat
+            if len(under_min_boutique_cis) > 0:
+                # Help small boutique sub-scenes (<10 native) claim close semantic matches rather than losing
+                # every borderline draw to 100+ member sibling macro-cards.
+                sub_sp = sp_mat[:, under_min_boutique_cis]
+                comp_mat[:, under_min_boutique_cis] += np.where(sub_sp >= 0.52, 0.06, 0.0).astype(np.float32)
             for bi, p_i in enumerate(batch_p):
                 for raw_sec in sec_kf_by_pid.get(p_i, ()):
                     can_sec = twin_to_canon.get(raw_sec)
@@ -1673,12 +1939,18 @@ def main() -> None:
                 g_max = float(g_max_arr[bi])
                 hy3_max = float(hy3_max_arr[bi])
 
-                if sp_b < g_max - 0.045:
+                is_boutique_target = canon_native_counts.get(c_target, BUNDLE_DEFAULT) < BUNDLE_DEFAULT
+                g_margin = 0.16 if is_boutique_target else 0.045
+                if sp_b < g_max - g_margin:
                     continue
                 d = full_dids[p_i]
                 raw_h = int(pid_home[p_i])
+                raw_h_sens = set(comm_sens_classes.get(raw_h, ()))
+                if raw_h_sens & {"adult", "likely_minors"} and d not in manual_approved_dids:
+                    continue
                 is_y3_h = raw_h in y3_comm_set
-                hy3_margin = 0.005 if (d in manual_approved_dids) else (0.06 if is_y3_h else 0.015)
+                is_hard_y3_h = bool(raw_h_sens & HARD_BLEED_Y3_CLASSES)
+                hy3_margin = 0.005 if (d in manual_approved_dids) else (0.06 if is_hard_y3_h else 0.015)
                 if sp_b < hy3_max + hy3_margin:
                     continue
 
@@ -1687,8 +1959,16 @@ def main() -> None:
 
                 if d in manual_approved_dids:
                     accepted = sp_b >= 0.48 and sf_b >= 0.44
-                elif is_y3_h:
+                elif is_hard_y3_h:
                     accepted = sp_b >= 0.66 and sf_b >= 0.62 and (t1_b >= 0.45 or kf2_hit or lv_hit >= 1)
+                elif is_boutique_target and not is_hard_y3_h:
+                    accepted = (
+                        sp_b >= 0.52
+                        and sf_b >= 0.48
+                        and (t1_b >= 0.28 or kf2_hit or lv_hit >= 1 or sp_b >= 0.60)
+                    )
+                elif is_y3_h:
+                    accepted = sp_b >= 0.64 and sf_b >= 0.58 and (t1_b >= 0.42 or kf2_hit or lv_hit >= 1)
                 else:
                     accepted = (
                         sp_b >= 0.58
@@ -1706,6 +1986,62 @@ def main() -> None:
                 card_t1_by_pid[(c_target, p_i)] = t1_b
                 if d in manual_approved_dids:
                     approved_dids_rehomed.append(d)
+
+        # Sub-scene refinement: when Leiden lumped genuine boutique-scene voices (e.g. interior design
+        # publications inside broad graphic-design or architecture clusters >=40 native) into a coarse
+        # sibling card even though their post embeddings sit >=+0.05 closer to a boutique card that is
+        # still under MIN_BOUTIQUE_ELIG + 2, move them to the finer boutique card (1-community-per-DID).
+        short_boutique_cards = [
+            cd_item
+            for cd_item in canon_cards
+            if cd_item.get("is_boutique")
+            and (len(cd_item["native_elig_pids"]) + len(rehomed_pids_by_canon[cd_item["community"]])) < (MIN_BOUTIQUE_ELIG + 2)
+        ]
+        if short_boutique_cards:
+            donor_cards = [cd_item for cd_item in canon_cards if len(cd_item["native_elig_pids"]) >= 40]
+            for cd_b in short_boutique_cards:
+                c_b = cd_b["community"]
+                ci_b = canon_idx_map[c_b]
+                needed = (MIN_BOUTIQUE_ELIG + 2) - (len(cd_b["native_elig_pids"]) + len(rehomed_pids_by_canon[c_b]))
+                if needed <= 0:
+                    continue
+                candidates_from_donors: list[tuple[float, int, dict, float, float]] = []
+                for cd_src in donor_cards:
+                    c_src = cd_src["community"]
+                    if c_src == c_b or (c_src, c_b) in high_h_pairs or len(cd_src["native_elig_pids"]) <= 35:
+                        continue
+                    ci_src = canon_idx_map[c_src]
+                    for p_i in cd_src["native_elig_pids"]:
+                        r_sub = pid_to_sub.get(p_i)
+                        if r_sub is None or int(sub_counts[r_sub]) < 5:
+                            continue
+                        sp_b = float(mm_posts_c[r_sub] @ Cp_canon[ci_b])
+                        if sp_b < 0.62:
+                            continue
+                        sp_src = float(mm_posts_c[r_sub] @ Cp_canon[ci_src])
+                        if sp_b < sp_src + 0.05:
+                            continue
+                        sf_b = float(mm_fused_c[r_sub] @ Cf_canon[ci_b])
+                        if sf_b < 0.54:
+                            continue
+                        t1_b = float(t1_c[r_sub] @ Ct_canon[ci_b])
+                        candidates_from_donors.append((sp_b - sp_src, p_i, cd_src, sp_b, t1_b))
+                candidates_from_donors.sort(key=lambda x: (-x[0], -x[3], x[1]))
+                for _margin, p_i, cd_src, sp_b, t1_b in candidates_from_donors:
+                    if needed <= 0:
+                        break
+                    if len(cd_src["native_elig_pids"]) <= 35 or p_i not in cd_src["native_elig_pids"]:
+                        continue
+                    c_src = cd_src["community"]
+                    cd_src["native_elig_pids"].remove(p_i)
+                    native_pid_to_canon.pop(p_i, None)
+                    card_sp_by_pid.pop((c_src, p_i), None)
+                    card_t1_by_pid.pop((c_src, p_i), None)
+                    rehomed_pids_by_canon[c_b].append(p_i)
+                    rehome_from_by_pid[p_i] = c_src
+                    card_sp_by_pid[(c_b, p_i)] = sp_b
+                    card_t1_by_pid[(c_b, p_i)] = t1_b
+                    needed -= 1
 
         # Finalize exclusions & showcase records for misplaced/deferred accounts that did NOT re-home
         canon_title_by_cid = {
@@ -1741,8 +2077,24 @@ def main() -> None:
         clean_lists_by_canon, _ = compute_clean_curated_lists_and_member_votes(
             parsed_topic_lists, final_pid_to_canon, collect_member_votes=False
         )
+        # Update the coherence map and export rescued rows for serving.
+        for idx_c, c_can in enumerate(canon_cids):
+            if int(c_can) not in card_coh_map:
+                card_coh_map[int(c_can)] = (round(float(Cohp_canon[idx_c]), 4), round(float(Coht_canon[idx_c]), 4))
+        serving_centroids = augment_card_centroids_npz(
+            c_npz_data,
+            canon_cids,
+            cp_canon=Cp_canon,
+            cf_canon=Cf_canon,
+            ct_canon=Ct_canon,
+            ctext_canon=Ctext_canon,
+            cohp_canon=Cohp_canon,
+            cohf_canon=Cohf_canon,
+            coht_canon=Coht_canon,
+        )
     else:
         canon_cards = stage_a_cards
+        serving_centroids = c_npz_data
 
     # Write finalized non_organic_exclude_dids.txt and build medoid_by_did with final exclusions
     (out_dir / "non_organic_exclude_dids.txt").write_text(
@@ -1766,11 +2118,13 @@ def main() -> None:
     pool_by_canon: dict[int, list[tuple[int, float]]] = {}  # only filled with --pool-depth > 0
     for cd_base in canon_cards:
         c = cd_base["community"]
+        is_boutique = bool(cd_base.get("is_boutique"))
+        min_card_elig = MIN_BOUTIQUE_ELIG if is_boutique else BUNDLE_DEFAULT
         native_pids = cd_base["native_elig_pids"]
         rehomed_pids = rehomed_pids_by_canon.get(c, [])
         rehomed_set_c = set(rehomed_pids)
         elig_pids = list(native_pids) + list(rehomed_pids)
-        if len(elig_pids) < BUNDLE_DEFAULT:
+        if len(elig_pids) < min_card_elig:
             excluded_cards["lt25_eligible"].append(c)
             continue
 
@@ -1802,6 +2156,11 @@ def main() -> None:
             ),
         )
 
+        rehome_cap_top25 = (
+            min(10, max(REHOME_MAX_TOP25, MIN_BOUTIQUE_ELIG + 2 - len(native_pids)))
+            if is_boutique
+            else REHOME_MAX_TOP25
+        )
         card_cands: list[int] = []
         big = 0
         sup_cnt = 0
@@ -1816,7 +2175,7 @@ def main() -> None:
                     continue
                 if (not args.strict_registered_only) and is_sup and sup_cnt >= SUP_MAX:
                     continue
-                if (not args.strict_registered_only) and is_rh and (d_cand not in manual_approved_dids) and rh_cnt >= REHOME_MAX_TOP25:
+                if (not args.strict_registered_only) and is_rh and (d_cand not in manual_approved_dids) and rh_cnt >= rehome_cap_top25:
                     continue
                 if fc > POP_LIMIT:
                     big += 1
@@ -1827,7 +2186,7 @@ def main() -> None:
             card_cands.append(p_i)
             if len(card_cands) >= 27:
                 break
-        if len(card_cands) < BUNDLE_DEFAULT:
+        if len(card_cands) < min_card_elig:
             excluded_cards["lt25_after_pop_or_sup_cap"].append(c)
             continue
         rehomed_in_top25_total += rh_cnt
@@ -1980,6 +2339,7 @@ def main() -> None:
                 "community_type": cd_base["community_type"],
                 "onboarding_fit": cd_base["onboarding_fit"],
                 "confidence": cd_base["confidence"],
+                "is_boutique": is_boutique,
                 "list_names": card_lists,
                 "all_clean_lists": card_lists_all[:8],
                 "cand_pids": card_cands,
@@ -2011,9 +2371,10 @@ def main() -> None:
     # 6. Deterministic 30-card S17 review draw by cityHash64(str(community))
     c_strs = [str(cd["community"]) for cd in kept_cards_raw]
     ch_in = "\n".join(c_strs).encode()
+    ch_bin = shutil.which("clickhouse") or "/opt/homebrew/bin/clickhouse"
     ch_out = subprocess.check_output(
         [
-            "clickhouse",
+            ch_bin,
             "local",
             "--structure",
             "c String",
@@ -2053,7 +2414,7 @@ def main() -> None:
         }
 
     # 7. Write sidecar descriptions, starter packs, blind key, and rich `inspector_index.json`
-    comparator = load_comparator_cached(out_dir, live_prof_by_did, hard_safety_excl | set(acct_excl_reason_by_did))
+    comparator = load_comparator_cached(out_dir, live_prof_by_did, hard_safety_excl | set(acct_excl_reason_by_did), inputs_dir)
     (out_dir / "comparator.json").write_text(json.dumps(comparator, indent=2, ensure_ascii=False))
     (out_dir / "packs_members.json").write_text(json.dumps(packs_detail_out, ensure_ascii=False))
     (out_dir / "blind_review_key.json").write_text(json.dumps(blind_secret, indent=2, ensure_ascii=False))
@@ -2072,7 +2433,15 @@ def main() -> None:
     (out_dir / "cards_descriptions.json").write_bytes(descs_bytes)
 
     # 8. Assemble compact `cards_v1.json` guaranteed <= 2,097,152 bytes
-    def serialize_catalog(cands_per_card: int, desc_limit: int, name_limit: int, name_top_k: int = 10) -> tuple[bytes, dict]:
+    def serialize_catalog(
+        cands_per_card: int,
+        desc_limit: int,
+        name_limit: int,
+        name_top_k: int = 10,
+        boutique_cands_cap: int = 25,
+        ln_limit: int = 2,
+        nb_limit: int = 6,
+    ) -> tuple[bytes, dict]:
         top_named_pids: set[int] = set()
         for cd in kept_cards_raw:
             top_named_pids.update(cd["cand_pids"][:name_top_k])
@@ -2104,7 +2473,8 @@ def main() -> None:
         cards_compact: dict[str, dict] = {}
         for cd in kept_cards_raw:
             scenes_map[cd["scene"]].append(cd)
-            c_pids = cd["cand_pids"][:cands_per_card]
+            card_cap = boutique_cands_cap if (cd.get("is_boutique") and len(cd["cand_pids"]) < BUNDLE_DEFAULT) else cands_per_card
+            c_pids = cd["cand_pids"][:card_cap]
             m_ids = [get_acct_id(p_i) for p_i in c_pids]
             did_to_aid = {full_dids[p_i]: m_ids[idx_p] for idx_p, p_i in enumerate(c_pids)}
 
@@ -2128,7 +2498,7 @@ def main() -> None:
                 "sz": cd["size"],
                 "el": cd["eligible"],
                 "t": cd["opus_label"][:58],
-                "ln": [[n[:28], int(k)] for n, k in cd["list_names"][:2]],
+                "ln": [[n[:28], int(k)] for n, k in cd["list_names"][:ln_limit]],
                 "m": m_ids,
             }
             if cd["lang"] != "en":
@@ -2142,8 +2512,8 @@ def main() -> None:
                 c_entry["fd"] = fd_compact
             if md_compact:
                 c_entry["md"] = md_compact
-            if cd["h_nbs"]:
-                c_entry["nb"] = cd["h_nbs"]
+            if cd["h_nbs"][:nb_limit]:
+                c_entry["nb"] = cd["h_nbs"][:nb_limit]
             cards_compact[str(cd["community"])] = c_entry
 
         scene_list = []
@@ -2205,9 +2575,21 @@ def main() -> None:
 
     chosen_bytes = b""
     chosen_payload: dict = {}
-    for c_lim, d_lim, n_lim, n_topk in ((25, 0, 26, 10), (25, 0, 22, 10), (25, 0, 18, 8), (25, 0, 14, 8), (25, 0, 0, 0)):
-        b_try, p_try = serialize_catalog(c_lim, d_lim, n_lim, n_topk)
-        print(f"[s17-build] trial (cands={c_lim}, desc={d_lim}, name={n_lim}, topk={n_topk}) -> {len(b_try):,} bytes", flush=True)
+    for c_lim, d_lim, n_lim, n_topk, b_cap, ln_lim, nb_lim in (
+        (25, 0, 26, 10, 25, 2, 6),
+        (25, 0, 22, 10, 25, 2, 6),
+        (25, 0, 18, 8, 25, 2, 6),
+        (25, 0, 14, 8, 25, 2, 6),
+        (25, 0, 0, 0, 25, 2, 6),
+        (25, 0, 0, 0, 16, 1, 4),
+        (25, 0, 0, 0, 12, 1, 3),
+        (25, 0, 0, 0, 10, 0, 2),
+    ):
+        b_try, p_try = serialize_catalog(c_lim, d_lim, n_lim, n_topk, b_cap, ln_lim, nb_lim)
+        print(
+            f"[s17-build] trial (cands={c_lim}, bcap={b_cap}, ln={ln_lim}, nb={nb_lim}, name={n_lim}) -> {len(b_try):,} bytes",
+            flush=True,
+        )
         if len(b_try) <= MAX_JSON_BYTES - 8_192:
             chosen_bytes, chosen_payload = b_try, p_try
             break
@@ -2444,15 +2826,29 @@ def main() -> None:
             violations.append(f"card {cid}: flagged community present")
         cl = claude_c.get(cid) or {}
         cx = claude_comm_extra.get(cid) or {}
-        if any(s and s != "none" for s in (cl.get("sensitivity") or [])):
+        opus_classes_v = {s.replace("/", "_").replace("-", "_") for s in (cl.get("sensitivity") or []) if s and s != "none"}
+        if opus_classes_v:
             violations.append(f"card {cid}: Opus sensitive card present ({cl.get('sensitivity')})")
-        a_top = [n for n, _k in a_names.get(cid, [])]
-        names_scr = a_top[:6] + all_names.get(cid, [])[:6] + [n for n, _k in cd.get("ln", [])]
-        kw_hit = {k for nm in names_scr for k in s6_kw.classes(nm)}
+        kw_hit = list_y3_keyword_classes(
+            a_names.get(cid, []),
+            all_names_counts.get(cid, []),
+            opus_classes_v,
+            args.strict_registered_only,
+            cd.get("ln", []),
+        )
         if kw_hit:
             violations.append(f"card {cid}: keyword sensitive card present ({sorted(kw_hit)})")
-        if len(cd["m"]) < BUNDLE_DEFAULT:
-            violations.append(f"card {cid}: <25 candidates ({len(cd['m'])})")
+        is_boutique_v = is_boutique_eligible_card(
+            cx.get("community_type") or "",
+            cx.get("onboarding_fit") or "",
+            cx.get("confidence") or "",
+            opus_classes_v,
+            args.strict_registered_only,
+            (cl.get("primary_language") or "en"),
+        )
+        min_v_cands = MIN_BOUTIQUE_ELIG if is_boutique_v else BUNDLE_DEFAULT
+        if len(cd["m"]) < min_v_cands:
+            violations.append(f"card {cid}: <{min_v_cands} candidates ({len(cd['m'])})")
 
         if not args.strict_registered_only:
             for nm_ln, k_ln in cd.get("ln", []):
@@ -2547,7 +2943,7 @@ def main() -> None:
             if (cid, int(nb)) in high_h_pairs:
                 violations.append(f"card {cid}: high-H neighbor {nb} in suggested neighbors")
 
-    raw_hashes, raw_hashes_sha = collect_raw_response_hashes(lake, s5_dir, out_dir)
+    raw_hashes, raw_hashes_sha = collect_raw_response_hashes(lake, s5_dir, out_dir, inputs_dir)
     (out_dir / "raw_response_hashes.txt").write_text("\n".join(raw_hashes) + "\n")
 
     ver_report = {
@@ -2641,6 +3037,8 @@ def main() -> None:
         }
         (out_dir / "pool_candidates.json").write_text(json.dumps(pool_sidecar, separators=(",", ":")))
         print(f"[s17-build] pool_candidates.json: cards={len(pool_cards):,}, depth={args.pool_depth}", flush=True)
+    if serving_centroids:
+        write_serving_card_centroids(out_dir, serving_centroids)
     print(
         f"[s17-build] PASS: v0_cards={len(chosen_payload['cards']):,}, bytes={len(chosen_bytes):,}/{MAX_JSON_BYTES:,}, "
         f"rehomed={rehome_summary['rehomed_eligible_total']:,} (top25={rehome_summary['rehomed_in_top25']:,}), "

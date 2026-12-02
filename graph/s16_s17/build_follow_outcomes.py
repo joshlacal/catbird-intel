@@ -55,10 +55,33 @@ MULT_MIN, MULT_MAX = 0.6, 1.25
 RR_FLOOR = 4.0              # RR at which the multiplier reaches MULT_MIN
 RR_BOOST = 4.0              # 1/RR at which the multiplier reaches MULT_MAX (symmetric in log RR with
                             # RR_FLOOR, so 0 removed of ~2.5 expected gives ~1.12, not the cap)
-DEFAULT_K = 1500            # pseudo-follows of prior. Method of moments on the Oct 2026 data
-                            # (var_theta = sum((O-E)^2 - O) / sum(E^2), accounts with E >= 1) gives
-                            # alpha ~ 2.6 expected removals, i.e. k ~ 1544 at g ~ 0.0017.
-DEFAULT_MIN_ELIGIBLE = 1000
+DEFAULT_K = 1500            # fallback pseudo-follows of prior when empirical-Bayes variance is non-positive
+EVIDENCE_EXPECTED = 3.5     # expected removals needed before moving off 1.0 (down from 10.0 so thousands of
+                            # rapid-unfollow accounts are downweighted rather than ~166 mega-accounts)
+DEFAULT_MIN_ELIGIBLE = 150  # fallback floor when --min-eligible is omitted and g == 0
+
+
+def estimate_k(cnt: np.ndarray, rem: np.ndarray, default_k: float = DEFAULT_K) -> tuple[float, float | None]:
+    """Empirical-Bayes method-of-moments shrinkage prior k = (1 / var_theta) / g.
+
+    Under O_i | theta_i ~ Poisson(theta_i * E_i) with E[theta] = 1 and Var(theta) = var_theta,
+    E[(O_i - E_i)^2 - O_i] = var_theta * E_i^2. Estimated over accounts with E_i >= 0.5 so medium
+    and boutique pool accounts contribute alongside headliners.
+    """
+    s = score(cnt, rem, 1.0)
+    g, e, o = s["g"], s["e"], s["o"]
+    m = e >= 0.5
+    if m.sum() < 10:
+        m = e >= 1.0
+    if g <= 0 or m.sum() < 10:
+        return float(default_k), None
+    denom = float((e[m] ** 2).sum())
+    if denom <= 0:
+        return float(default_k), None
+    var = float((((o[m] - e[m]) ** 2) - o[m]).sum() / denom)
+    if var <= 0:
+        return float(default_k), var
+    return float(max(25.0, min(5000.0, (1.0 / var) / g))), var
 
 
 def multiplier(rr: float, eligible: int, min_eligible: int) -> float:
@@ -150,11 +173,17 @@ def score(cnt: np.ndarray, rem: np.ndarray, k: float, h: np.ndarray | None = Non
     return {"g": float(g), "h": h, "n": n, "o": o, "e": e, "rr": rr, "keep": 1.0 - g * rr}
 
 
-def build(follows: pathlib.Path, pool: pathlib.Path, k: float, min_eligible: int,
-          include_bursts: bool = False) -> dict:
+def build(follows: pathlib.Path, pool: pathlib.Path, k: float | None = None,
+          min_eligible: int | None = None, include_bursts: bool = False) -> dict:
     pool_version, dids = load_pool(pool)
     s = scan(follows, dids, include_bursts=include_bursts)
-    sc = score(s["cnt"], s["rem"], k)
+    kk, mom_var = (float(k), None) if k is not None else estimate_k(s["cnt"], s["rem"])
+    sc = score(s["cnt"], s["rem"], kk)
+    me = (
+        int(min_eligible)
+        if min_eligible is not None
+        else (max(25, min(DEFAULT_MIN_ELIGIBLE, math.ceil(EVIDENCE_EXPECTED / sc["g"]))) if sc["g"] > 0 else DEFAULT_MIN_ELIGIBLE)
+    )
     iso = lambda us: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(us / 1e6))  # noqa: E731
     accounts = {}
     for j, did in enumerate(dids):
@@ -168,15 +197,16 @@ def build(follows: pathlib.Path, pool: pathlib.Path, k: float, min_eligible: int
             "removedObs": int(sc["o"][j]),
             "expectedRemoved": round(float(sc["e"][j]), 3),
             "keepRate": round(float(sc["keep"][j]), 6),
-            "multiplier": round(multiplier(rr, n, min_eligible), 4),
+            "multiplier": round(multiplier(rr, n, me), 4),
         }
     return {
         "version": VERSION,
         "metric": "age-standardised share of window-alive follows deleted during the live observation window",
         "window": {"from": iso(s["c_min"]), "to": iso(s["c_max"])},
         "observation": {"from": iso(s["obs_from"]), "to": iso(s["obs_to"])},
-        "k": k,
-        "minEligible": min_eligible,
+        "k": round(kk, 2) if k is None else k,
+        "momVarTheta": round(mom_var, 6) if mom_var is not None else None,
+        "minEligible": me,
         "burstsExcluded": not include_bursts,
         "burstMin": BURST_MIN,
         "multiplierMap": {"min": MULT_MIN, "max": MULT_MAX, "rrFloor": RR_FLOOR, "rrBoost": RR_BOOST},
@@ -192,8 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--follows", required=True, type=pathlib.Path)
     ap.add_argument("--pool", required=True, type=pathlib.Path)
     ap.add_argument("--out", required=True, type=pathlib.Path)
-    ap.add_argument("--k", type=float, default=DEFAULT_K)
-    ap.add_argument("--min-eligible", type=int, default=DEFAULT_MIN_ELIGIBLE)
+    ap.add_argument("--k", type=float, default=None, help="default: empirical-Bayes method of moments")
+    ap.add_argument("--min-eligible", type=int, default=None, help="default: ceil(3.5 / g) capped at 150")
     ap.add_argument("--include-bursts", action="store_true")
     ap.add_argument("--threads", type=int, default=8)
     a = ap.parse_args(argv)

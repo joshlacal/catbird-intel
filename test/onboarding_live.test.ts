@@ -156,19 +156,19 @@ describe("live onboarding: what is shown is what is followed", () => {
       expect(card.sampleAccountDids).toHaveLength(6);
       expect(detail.members.slice(0, 6).map((m) => m.did)).toEqual(card.sampleAccountDids);
       expect(detail.community.sampleAccountDids).toEqual(card.sampleAccountDids);
-      expect(detail.defaultLineupCount).toBe(6);
-      expect(detail.boostedLineupCount).toBe(12);
+      expect(detail.defaultLineupCount).toBe(3);
+      expect(detail.boostedLineupCount).toBe(6);
     }
 
     const solved = await engine.solveBundle({ selections: [pick(103), pick(104, 2)] }, VIEWER);
     const from = (cid: number) => solved.follows.filter((f) => f.communityId === cid).map((f) => f.did);
     const sheet103 = (await engine.getCommunity(103, VIEWER))!.members.map((m) => m.did);
     const sheet104 = (await engine.getCommunity(104, VIEWER))!.members.map((m) => m.did);
-    expect(from(103)).toEqual(sheet103.slice(0, 6));
-    expect(from(104)).toEqual(sheet104.slice(0, 12));
-    expect(solved.summary.totalFollows).toBe(18);
+    expect(from(103)).toEqual(sheet103.slice(0, 3));
+    expect(from(104)).toEqual(sheet104.slice(0, 6));
+    expect(solved.summary.totalFollows).toBe(9);
     // Follows come back grouped by scene, in the order the scenes were picked.
-    expect(solved.follows.map((f) => f.communityId)).toEqual([...Array(6).fill(103), ...Array(12).fill(104)]);
+    expect(solved.follows.map((f) => f.communityId)).toEqual([...Array(3).fill(103), ...Array(6).fill(104)]);
   });
 
   test("an account the viewer already follows is never shown, offered or counted", async () => {
@@ -182,7 +182,7 @@ describe("live onboarding: what is shown is what is followed", () => {
     const shown = [...card.sampleAccountDids, ...detail.members.map((m) => m.did),
       ...solved.follows.map((f) => f.did), ...solved.bench.map((f) => f.did)];
     for (const did of shown) expect(follows).not.toContain(did);
-    expect(solved.follows).toHaveLength(6); // every slot is a new follow
+    expect(solved.follows).toHaveLength(3); // every slot is a new follow
     expect(solved.alreadyFollowingInScenes).toBe(12);
   });
 
@@ -190,7 +190,7 @@ describe("live onboarding: what is shown is what is followed", () => {
     const engine = engineWith({ fetcher: async () => { throw new Error("appview down"); } });
     const seeds = [memberDid(101, 0), memberDid(101, 6)];
     const solved = await engine.solveBundle({ selections: [pick(101)], seedFollowDids: seeds }, VIEWER);
-    expect(solved.follows).toHaveLength(6);
+    expect(solved.follows).toHaveLength(3);
     for (const follow of solved.follows) expect(seeds).not.toContain(follow.did);
   });
 
@@ -235,14 +235,14 @@ describe("live onboarding: what is shown is what is followed", () => {
 });
 
 describe("live onboarding: sizing", () => {
-  test("six per picked scene, twelve per boosted scene, and no duplicates across scenes", async () => {
+  test("three per picked scene, six per boosted scene, and no duplicates across scenes", async () => {
     const engine = engineWith();
     const solved = await engine.solveBundle({ selections: [pick(101), pick(102), pick(103, 2)] }, VIEWER);
     const dids = solved.follows.map((f) => f.did);
     expect(new Set(dids).size).toBe(dids.length);
-    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(6);
-    expect(solved.follows.filter((f) => f.communityId === 102)).toHaveLength(6);
-    expect(solved.follows.filter((f) => f.communityId === 103)).toHaveLength(12);
+    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(3);
+    expect(solved.follows.filter((f) => f.communityId === 102)).toHaveLength(3);
+    expect(solved.follows.filter((f) => f.communityId === 103)).toHaveLength(6);
     expect(solved.summary.coveredCommunities).toBe(3);
   });
 
@@ -254,9 +254,9 @@ describe("live onboarding: sizing", () => {
     const solved = await engine.solveBundle({ selections: [pick(102), pick(101)] }, VIEWER);
     const dids = solved.follows.map((f) => f.did);
     expect(new Set(dids).size).toBe(dids.length);
-    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(6);
-    expect(solved.follows.filter((f) => f.communityId === 102)).toHaveLength(6);
-    for (const did of [...a.slice(0, 6), ...b.slice(0, 6)]) expect(dids).toContain(did); // everyone shown is followed
+    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(3);
+    expect(solved.follows.filter((f) => f.communityId === 102)).toHaveLength(3);
+    for (const did of [...a.slice(0, 3), ...b.slice(0, 3)]) expect(dids).toContain(did); // everyone in lineup share is followed
   });
 
   test("an older client's targetSize is one total, split by weight, still a prefix of each list", async () => {
@@ -278,11 +278,11 @@ describe("live onboarding: sizing", () => {
   });
 
   test("the automatic total is capped, trimming boosted extras before anything else", async () => {
-    const engine = engineWith({ config: { maxAutoTotal: 20 } });
+    const engine = engineWith({ config: { maxAutoTotal: 10 } });
     const solved = await engine.solveBundle({ selections: [pick(101, 2), pick(103, 2)] }, VIEWER);
-    expect(solved.follows).toHaveLength(20);
-    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(10);
-    expect(solved.follows.filter((f) => f.communityId === 103)).toHaveLength(10);
+    expect(solved.follows).toHaveLength(10);
+    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(5);
+    expect(solved.follows.filter((f) => f.communityId === 103)).toHaveLength(5);
   });
 
   test("a duel won by a scene the viewer did not pick adds three follows from it", async () => {
@@ -292,14 +292,14 @@ describe("live onboarding: sizing", () => {
       swipes: [{ swipeId: "s1", communityA: 103, communityB: 101, choice: "a" },
         { swipeId: "s2", communityA: 104, communityB: 102, choice: "neither" }],
     }, VIEWER);
-    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(6);
+    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(3);
     expect(solved.follows.filter((f) => f.communityId === 103)).toHaveLength(3);
     expect(solved.follows.filter((f) => [102, 104].includes(f.communityId))).toHaveLength(0);
   });
 
   test("nothing picked falls back to the catalog's first scenes", async () => {
     const solved = await engineWith().solveBundle({ selections: [] }, VIEWER);
-    expect(solved.follows).toHaveLength(24);
+    expect(solved.follows).toHaveLength(12);
   });
 });
 
@@ -308,14 +308,14 @@ describe("live onboarding: pins, exclusions and alternates", () => {
     const engine = engineWith();
     const sheet = (await engine.getCommunity(101, VIEWER))!.members.map((m) => m.did);
     const base = await engine.solveBundle({ selections: [pick(101)] }, VIEWER);
-    expect(base.follows.map((f) => f.did)).toEqual(sheet.slice(0, 6));
-    expect(base.bench.map((f) => f.did)).toEqual(sheet.slice(6, 8));
+    expect(base.follows.map((f) => f.did)).toEqual(sheet.slice(0, 3));
+    expect(base.bench.map((f) => f.did)).toEqual(sheet.slice(3, 5));
 
     const pinned = await engine.solveBundle({ selections: [pick(101)], pinnedDids: [sheet[20]!] }, VIEWER);
-    expect(pinned.follows.map((f) => f.did)).toEqual([...sheet.slice(0, 6), sheet[20]!]);
+    expect(pinned.follows.map((f) => f.did)).toEqual([...sheet.slice(0, 3), sheet[20]!]);
 
     const excluded = await engine.solveBundle({ selections: [pick(101)], excludedDids: [sheet[1]!] }, VIEWER);
-    expect(excluded.follows.map((f) => f.did)).toEqual([sheet[0]!, ...sheet.slice(2, 7)]);
+    expect(excluded.follows.map((f) => f.did)).toEqual([sheet[0]!, ...sheet.slice(2, 4)]);
 
     // Pinning someone from a scene that was not picked still follows them, under their own scene.
     const outsider = memberDid(104, 4);
@@ -323,16 +323,28 @@ describe("live onboarding: pins, exclusions and alternates", () => {
     expect(outside.follows.at(-1)).toMatchObject({ did: outsider, communityId: 104 });
   });
 
-  test("pace changes how accounts are delivered, never who is followed", async () => {
+  test("pace changes how accounts are delivered, never who is followed, and balanced marks >=6/day & curators originals-only", async () => {
     const engine = engineWith();
     const calm = await engine.solveBundle({
       selections: [pick(101, 2)], controls: { pace: "calm", originalsOnlyForHeavyReposters: true },
+    }, VIEWER);
+    const balanced = await engine.solveBundle({
+      selections: [pick(101, 2)], controls: { pace: "balanced", originalsOnlyForHeavyReposters: true },
     }, VIEWER);
     const lively = await engine.solveBundle({
       selections: [pick(101, 2)], controls: { pace: "lively", originalsOnlyForHeavyReposters: false },
     }, VIEWER);
     expect(calm.follows.map((f) => f.did)).toEqual(lively.follows.map((f) => f.did));
+    expect(balanced.follows.map((f) => f.did)).toEqual(lively.follows.map((f) => f.did));
     expect(lively.follows.every((f) => !f.hideReposts)).toBe(true);
+    // On balanced pace, curators and >= 42 posts/wk (>= 6/day) accounts are automatically marked originals_only
+    for (const f of balanced.follows) {
+      if (f.role === "scene_curator" || f.estimatedPostsPerWeek >= 42) {
+        expect(f.hideReposts).toBe(true);
+        expect(f.deliveryMode).toBe("originals_only");
+        expect(f.recommendOriginalsOnly).toBe(true);
+      }
+    }
     expect(calm.summary.estimatedDailyPosts).toBeLessThanOrEqual(lively.summary.estimatedDailyPosts);
   });
 });
@@ -415,7 +427,7 @@ describe("live onboarding: rotation and variety", () => {
     }
   });
 
-  test("across sessions the deep pool is used, and stronger accounts lead more often", async () => {
+  test("across sessions the capped deep pool (<=45) is used, ranks 1..25 dominate, and tail >45 is excluded", async () => {
     const appearances = new Map<string, number>();
     for (let i = 0; i < 200; i++) {
       const engine = engineWith({ seed: (i + 0.5) / 200 });
@@ -423,10 +435,13 @@ describe("live onboarding: rotation and variety", () => {
         appearances.set(m.did, (appearances.get(m.did) ?? 0) + 1);
       }
     }
-    expect(appearances.size).toBeGreaterThan(25); // more than the bundle's own 25
-    const top = Array.from({ length: 10 }, (_, i) => appearances.get(memberDid(104, i)) ?? 0);
-    const deep = Array.from({ length: 10 }, (_, i) => appearances.get(memberDid(104, 50 + i)) ?? 0);
-    expect(top.reduce((a, b) => a + b, 0)).toBeGreaterThan(3 * deep.reduce((a, b) => a + b, 0));
+    expect(appearances.size).toBeGreaterThan(25); // deeper than the bundle's own 25, up to maxPoolPerScene (45)
+    expect(appearances.size).toBeLessThanOrEqual(45);
+    const top25 = Array.from({ length: 25 }, (_, i) => appearances.get(memberDid(104, i)) ?? 0);
+    const deep35to44 = Array.from({ length: 10 }, (_, i) => appearances.get(memberDid(104, 35 + i)) ?? 0);
+    const beyond45 = Array.from({ length: 15 }, (_, i) => appearances.get(memberDid(104, 45 + i)) ?? 0);
+    expect(beyond45.reduce((a, b) => a + b, 0)).toBe(0);
+    expect(top25.reduce((a, b) => a + b, 0)).toBeGreaterThan(6 * deep35to44.reduce((a, b) => a + b, 0));
   });
 
   test("accounts close to the viewer's existing follows move up", async () => {
@@ -469,7 +484,7 @@ describe("live onboarding: fallbacks and surfaces", () => {
     const detail = (await engine.getCommunity(101, VIEWER))!;
     expect(detail.members.length).toBeLessThanOrEqual(25);
     const solved = await engine.solveBundle({ selections: [pick(101)] }, VIEWER);
-    expect(solved.follows.map((f) => f.did)).toEqual(detail.members.slice(0, 6).map((m) => m.did));
+    expect(solved.follows.map((f) => f.did)).toEqual(detail.members.slice(0, 3).map((m) => m.did));
   });
 
   test("a pool built for another catalog is left out, and the catalog's own members still serve", async () => {
@@ -510,8 +525,8 @@ describe("live onboarding: fallbacks and surfaces", () => {
 
   test("the preview timeline shows posts by the people the lineup follows, mixing scenes", async () => {
     const engine = engineWith();
-    const solved = await engine.solveBundle({ selections: [pick(101), pick(103)] }, VIEWER);
-    const preview = await engine.previewTimeline({ selections: [pick(101), pick(103)], limit: 12 }, VIEWER);
+    const solved = await engine.solveBundle({ selections: [pick(101, 2), pick(103, 2)] }, VIEWER);
+    const preview = await engine.previewTimeline({ selections: [pick(101, 2), pick(103, 2)], limit: 12 }, VIEWER);
     expect(preview.items).toHaveLength(12);
     const lineup = new Set(solved.follows.map((f) => f.did));
     for (const item of preview.items) expect(lineup.has(/^at:\/\/(did:[^/]+)\//.exec(item.post)![1]!)).toBe(true);
@@ -549,7 +564,7 @@ describe("live onboarding: bounds and follow loading", () => {
     const before = (await engine.getCommunity(101, ANON))!.members.map((m) => m.did);
     const followed = [before[0]!, before[2]!];
     const withSeeds = await engine.solveBundle({ selections: [pick(101)], seedFollowDids: followed }, ANON);
-    expect(withSeeds.follows).toHaveLength(6);
+    expect(withSeeds.follows).toHaveLength(3);
     for (const follow of withSeeds.follows) expect(followed).not.toContain(follow.did);
     // The next signed-out request, from anyone, sees the scene as if nothing had been sent.
     expect((await engine.getCommunity(101, ANON))!.members.map((m) => m.did)).toEqual(before);
@@ -568,32 +583,91 @@ describe("live onboarding: bounds and follow loading", () => {
     expect(hidden).toEqual([4, 5, 6, 7].map((i) => memberDid(101, i)));
   });
 
-  test("taste comes from the first page of follows, however much more arrives", async () => {
+  test("tasteCentroid resists page-1 impulse-follow pollution and filters low-quality follows", async () => {
+    // Even DIDs point along dim 0 (clean taste); odd DIDs point along dim 1 (impulse/spam direction).
     const vector = (did: string): Uint8Array | null => {
+      if (did.startsWith("did:plc:impulse")) {
+        const out = new Uint8Array(256);
+        out[1] = 100;
+        return out;
+      }
+      if (did.startsWith("did:plc:kept") || did.startsWith("did:plc:spam")) {
+        const out = new Uint8Array(256);
+        out[did.startsWith("did:plc:kept") ? 0 : 1] = 100;
+        return out;
+      }
       const m = /m(\d{4})$/.exec(did);
       if (!m) return null;
       const out = new Uint8Array(256);
       out[Number(m[1]) % 2] = 100;
       return out;
     };
-    const even = Array.from({ length: 12 }, (_, i) => memberDid(104, i * 2));
-    const odd = Array.from({ length: 12 }, (_, i) => memberDid(104, i * 2 + 1));
     const bundle = buildBundle();
-    const order = async (pages: string[][]) => {
-      const engine = new LiveOnboardingEngine({
+
+    // Case 1: Viewer has 50 recent impulse follows on page 1 (dim 1) + 60 older kept follows on page 2 (dim 0),
+    // total 110 > 80 -> older kept follows dominate and steer toward even (dim 0) members, NOT odd (dim 1)!
+    const page1Impulse = Array.from({ length: 50 }, (_, i) => `did:plc:impulse${i}`);
+    const page2Kept = Array.from({ length: 60 }, (_, i) => `did:plc:kept${i}`);
+    let evenWithImpulse = 0;
+    let evenCleanOnly = 0;
+    for (let salt = 1; salt <= 40; salt++) {
+      const polluted = new LiveOnboardingEngine({
         catalog: new S17CatalogEngine(bundle),
         pool: buildPool(bundle),
         vectors: { rawVectorForDid: (did) => vector(did) },
         followsFetcher: async (_did, onPage) => {
-          for (const page of pages) onPage(page);
+          onPage(page1Impulse);
+          onPage(page2Kept);
         },
         now: () => FIXED_NOW,
-        orderSalt: 7,
+        orderSalt: salt,
       });
-      return (await engine.getCommunity(103, VIEWER))!.members.map((m) => m.did);
-    };
-    expect(await order([even, odd])).toEqual(await order([even]));
-    expect(await order([even, odd])).not.toEqual(await order([odd, even]));
+      const clean = new LiveOnboardingEngine({
+        catalog: new S17CatalogEngine(bundle),
+        pool: buildPool(bundle),
+        vectors: { rawVectorForDid: (did) => vector(did) },
+        followsFetcher: async (_did, onPage) => {
+          onPage(page2Kept.slice(0, 20));
+        },
+        now: () => FIXED_NOW,
+        orderSalt: salt,
+      });
+      for (const m of (await polluted.getCommunity(103, VIEWER))!.members.slice(0, 12)) {
+        if (Number(/m(\d{4})$/.exec(m.did)![1]) % 2 === 0) evenWithImpulse += 1;
+      }
+      for (const m of (await clean.getCommunity(103, VIEWER))!.members.slice(0, 12)) {
+        if (Number(/m(\d{4})$/.exec(m.did)![1]) % 2 === 0) evenCleanOnly += 1;
+      }
+    }
+    expect(evenWithImpulse / (40 * 12)).toBeGreaterThan(0.55);
+    expect(Math.abs(evenWithImpulse - evenCleanOnly) / (40 * 12)).toBeLessThan(0.08);
+
+    // Case 2: Even on a short (<80) follow list, spam/bot follows flagged by signalForDid are ignored!
+    const spamWave = Array.from({ length: 25 }, (_, i) => `did:plc:spam${i}`);
+    const cleanTen = Array.from({ length: 10 }, (_, i) => `did:plc:kept${i}`);
+    let evenFiltered = 0;
+    for (let salt = 1; salt <= 30; salt++) {
+      const eng = new LiveOnboardingEngine({
+        catalog: new S17CatalogEngine(bundle),
+        pool: buildPool(bundle),
+        vectors: {
+          rawVectorForDid: (did) => vector(did),
+          signalForDid: (did) =>
+            did.startsWith("did:plc:spam")
+              ? { eligible: true, spamPermille: 600, botPermille: 550, qualityScoreBps: 1800 }
+              : { eligible: true, spamPermille: 10, botPermille: 10, qualityScoreBps: 8500 },
+        },
+        followsFetcher: async (_did, onPage) => {
+          onPage([...spamWave, ...cleanTen]);
+        },
+        now: () => FIXED_NOW,
+        orderSalt: salt,
+      });
+      for (const m of (await eng.getCommunity(103, VIEWER))!.members.slice(0, 12)) {
+        if (Number(/m(\d{4})$/.exec(m.did)![1]) % 2 === 0) evenFiltered += 1;
+      }
+    }
+    expect(evenFiltered / (30 * 12)).toBeGreaterThan(0.56);
   });
 
   test("a failed follow-list load is retried after a short wait, not at once and not never", async () => {
@@ -690,7 +764,7 @@ describe("live onboarding: bounds and follow loading", () => {
     const pinned = Array.from({ length: 30 }, (_, i) => memberDid(104, i));
     const solved = await engine.solveBundle({ selections: [pick(101)], pinnedDids: pinned }, VIEWER);
     expect(solved.follows).toHaveLength(10);
-    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(6);
+    expect(solved.follows.filter((f) => f.communityId === 101)).toHaveLength(3);
   });
 
   test("a viewer who opens more scenes than are held gets the same order when one is rebuilt", async () => {
@@ -768,14 +842,14 @@ describe("live onboarding over HTTP", () => {
     const detail = await (await liveHandler(
       new Request("http://intel.local/xrpc/blue.catbird.intel.getCommunity?communityId=103"))).json() as {
       members: { did: string }[]; defaultLineupCount: number };
-    expect(detail.defaultLineupCount).toBe(6);
+    expect(detail.defaultLineupCount).toBe(3);
     expect(detail.members.length).toBe(40);
 
     const solved = await (await liveHandler(post("blue.catbird.onboarding.solveBundle", {
       selections: [{ communityId: 103, weight: 1 }, { communityId: 101, weight: 2 }],
     }))).json() as { follows: { did: string; communityId: number }[]; bench: unknown[] };
-    expect(solved.follows).toHaveLength(18);
-    expect(solved.follows.slice(0, 6).map((f) => f.did)).toEqual(detail.members.slice(0, 6).map((m) => m.did));
+    expect(solved.follows).toHaveLength(9);
+    expect(solved.follows.slice(0, 3).map((f) => f.did)).toEqual(detail.members.slice(0, 3).map((m) => m.did));
     expect(solved.bench.length).toBeGreaterThan(0);
 
     // Limits the live engine raises stay at their old values on the static engine.

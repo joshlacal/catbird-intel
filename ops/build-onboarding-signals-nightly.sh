@@ -25,7 +25,7 @@ FOLLOW_WINDOW_DAYS="${FOLLOW_WINDOW_DAYS:-20}"
 THREADS="${SIGNALS_THREADS:-4}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILDER="${SIGNALS_BUILDER:-$SCRIPT_DIR/../graph/s16_s17/build_onboarding_signals.py}"
-TABLES=(posts follows account_status)
+TABLES=(posts engagements follows account_status)
 
 mkdir -p "$INPUT_ROOT"
 
@@ -85,9 +85,9 @@ for d in "$INPUT_ROOT"/20*; do
   [ -d "$d" ] || continue
   day="$(basename "$d")"
   if [[ "$day" < "$days_cut" ]]; then
-    rm -f "$d"/posts.parquet "$d"/follows.parquet "$d"/account_status.parquet
+    rm -f "$d"/posts.parquet "$d"/engagements.parquet "$d"/follows.parquet "$d"/account_status.parquet
     rmdir "$d" 2>/dev/null || true
   elif [[ "$day" < "$posts_cut" ]]; then
-    rm -f "$d"/posts.parquet
+    rm -f "$d"/posts.parquet "$d"/engagements.parquet
   fi
 done

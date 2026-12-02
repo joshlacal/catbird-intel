@@ -67,6 +67,7 @@ export function planScenes(
   selections: CommunitySelectionInput[],
   swipes: CalibrationSwipeAnswerInput[],
   targetSize: number | undefined,
+  allowDefaultScenes: boolean,
 ): { communityId: number; quota: number; picked: boolean }[] {
   const picked: { communityId: number; boosted: boolean }[] = [];
   const seen = new Set<number>();
@@ -75,7 +76,7 @@ export function planScenes(
     seen.add(selection.communityId);
     picked.push({ communityId: selection.communityId, boosted: selection.weight === 2 });
   }
-  if (picked.length === 0) {
+  if (picked.length === 0 && allowDefaultScenes) {
     // Nothing picked: the same four-scene fallback the static engine uses.
     for (const community of catalog.bundle.communities.slice(0, 4)) {
       seen.add(community.communityId);

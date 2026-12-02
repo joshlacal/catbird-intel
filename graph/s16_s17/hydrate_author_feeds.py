@@ -1113,9 +1113,9 @@ def main() -> None:
 
     if not args.skip_eg2:
         model_dir = lake / "models/embeddinggemma-2"
-        centroid_path = out_dir / "card_centroids.npz"
+        centroid_path = out_dir / "card_centroids_serving.npz"
         if not centroid_path.is_file():
-            centroid_path = out_dir / "card_centroids_serving.npz"
+            centroid_path = out_dir / "card_centroids.npz"
         n_scored = score_live_posts_eg2(conn, did_to_home, centroid_path, model_dir)
         print(f"[hydrate-feeds] Scored {n_scored:,} hydrated feeds with EG2 live-post cosine.", flush=True)
 

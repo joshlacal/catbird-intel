@@ -565,8 +565,11 @@ def load_parsed_topic_lists(
                 seen_owner_set.add((owner, sig_b))
                 parsed.append((owner, nm, tuple(pids)))
 
-    with open(cache_p, "wb") as fh:
-        pickle.dump(parsed, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
+        tmp_cache = pathlib.Path(tmp_dir) / cache_p.name
+        with tmp_cache.open("wb") as fh:
+            pickle.dump(parsed, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp_cache.replace(cache_p)
     return parsed
 
 
@@ -693,17 +696,24 @@ def prepare_inputs_cache(
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    if inputs_dir != out_dir and (inputs_dir / "cache").is_dir():
-        for src_cf in (inputs_dir / "cache").iterdir():
-            if not src_cf.is_file():
-                continue
-            dst_cf = cache_dir / src_cf.name
-            if dst_cf.exists() and not dst_cf.is_symlink():
-                continue
-            with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
-                tmp_cache = pathlib.Path(tmp_dir) / src_cf.name
-                shutil.copyfile(src_cf, tmp_cache)
-                tmp_cache.replace(dst_cf)
+    # Older builds could leave links into an input directory that is no
+    # longer selected. Make their contents private before any cache writer runs.
+    seeds = {entry.name: entry for entry in cache_dir.iterdir() if entry.is_symlink()}
+    input_cache = inputs_dir / "cache"
+    if input_cache != cache_dir and input_cache.is_dir():
+        seeds.update({entry.name: entry for entry in input_cache.iterdir() if entry.is_file()})
+    for name, source in seeds.items():
+        destination = cache_dir / name
+        if destination.exists() and not destination.is_symlink():
+            continue
+        if not source.is_file():
+            if destination.is_symlink():
+                destination.unlink(missing_ok=True)
+            continue
+        with tempfile.TemporaryDirectory(dir=cache_dir) as tmp_dir:
+            tmp_cache = pathlib.Path(tmp_dir) / name
+            shutil.copyfile(source, tmp_cache)
+            tmp_cache.replace(destination)
     return inputs_dir, out_dir, cache_dir
 
 

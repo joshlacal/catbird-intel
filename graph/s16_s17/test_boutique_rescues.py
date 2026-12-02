@@ -155,12 +155,19 @@ def test_relative_inputs_seed_an_independent_cache(tmp_path: pathlib.Path, monke
     # Plant a dangling relative symlink simulating a broken prior run
     (out_rel / "cache/a_lists_sample.json").symlink_to(pathlib.Path("rel_inputs/cache/a_lists_sample.json"))
     assert not (out_rel / "cache/a_lists_sample.json").exists()
+    older_source = tmp_path / "old-cache.json"
+    older_source.write_text('{"previous": true}')
+    (out_rel / "cache/other.json").symlink_to(older_source)
 
     in_abs, out_abs, cache_abs = B.prepare_inputs_cache(in_rel, out_rel)
     assert in_abs.is_absolute() and out_abs.is_absolute()
     copied = cache_abs / "a_lists_sample.json"
     assert copied.is_file() and not copied.is_symlink()
     assert copied.read_text() == '{"ok": true}'
+    previous_cache = cache_abs / "other.json"
+    assert previous_cache.is_file() and not previous_cache.is_symlink()
+    previous_cache.write_text('{"local": true}')
+    assert older_source.read_text() == '{"previous": true}'
     copied.write_text('{"recomputed": true}')
     B.prepare_inputs_cache(in_rel, out_rel)
     assert copied.read_text() == '{"recomputed": true}'

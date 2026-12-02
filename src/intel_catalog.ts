@@ -413,7 +413,8 @@ export class S17CatalogEngine {
     const filteredTokens = rawTokens.filter((t) => !QUERY_STOPWORDS.has(t));
     const qTokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
     const n = this.bundle.communities.length;
-    if (n === 0 || qTokens.length === 0) return this.bundle.communities;
+    if (n === 0 || !qLower) return this.bundle.communities;
+    if (qTokens.length === 0) return [];
 
     const queryLenses = matchTopicLensesForQuery(qLower);
     const queryLensSlugs = new Set(queryLenses.map((l) => l.slug));
@@ -761,8 +762,9 @@ export class S17CatalogEngine {
 
   private computePosteriorWeights(
     selections: CommunitySelectionInput[],
-    swipes: CalibrationSwipeAnswerInput[] = [],
-    seedFollowDids: string[] = [],
+    swipes: CalibrationSwipeAnswerInput[],
+    seedFollowDids: string[],
+    allowDefaultScenes: boolean,
   ): Map<number, number> {
     const weights = new Map<number, number>();
     const add = (cid: number, delta: number) => {
@@ -804,8 +806,8 @@ export class S17CatalogEngine {
       }
     }
 
-    // Fallback if user selected nothing or zeroed everything
-    if ([...weights.values()].every((v) => v <= 0.05)) {
+    // Offer starting scenes when the viewer left search empty.
+    if (allowDefaultScenes && [...weights.values()].every((v) => v <= 0.05)) {
       for (const c of this.bundle.communities.slice(0, 4)) {
         weights.set(c.communityId, 1.0);
       }
@@ -835,9 +837,10 @@ export class S17CatalogEngine {
       ...(params.seedFollowDids ?? []),
     ]);
 
-    const queryList = [...(params.queries ?? []), ...(params.q ? [params.q] : [])];
+    const queryList = [...(params.queries ?? []), params.q ?? ""].map((query) => query.trim()).filter(Boolean);
+    const allowDefaultScenes = queryList.length === 0;
     const effectiveSelections =
-      params.selections.length > 0 || queryList.length === 0
+      params.selections.length > 0 || allowDefaultScenes
         ? params.selections
         : queryList
             .flatMap((qStr) => this.hybridRankCommunities(qStr).slice(0, 2))
@@ -847,7 +850,8 @@ export class S17CatalogEngine {
     const weights = this.computePosteriorWeights(
       effectiveSelections,
       params.swipes ?? [],
-      params.seedFollowDids ?? [],
+      allowDefaultScenes || effectiveSelections.length > 0 ? params.seedFollowDids ?? [] : [],
+      allowDefaultScenes,
     );
     const rankedComms = [...weights.entries()]
       .filter(([, w]) => w > 0.05)

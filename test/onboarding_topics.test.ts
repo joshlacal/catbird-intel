@@ -241,6 +241,38 @@ describe("Canonical Topic Lenses & mainstream query resolution", () => {
     expect(matchTopicLensesForQuery("yarn lock workspace")).toEqual([]);
   });
 
+  test("query-only lineups keep matches and omit unrelated default scenes", async () => {
+    const football = makeCommunity(
+      100, "Football tactics", "Formation analysis and match reports.",
+      100, "football", "Football", "sports_motorsport", [], ["football", "tactics"],
+    );
+    const seedDid = "did:plc:seed-for-football";
+    const catalog = new S17CatalogEngine({
+      ...buildTopicsSyntheticBundle(),
+      communities: [football],
+      warmStartIndex: { [seedDid]: [[100, 10_000]] },
+    });
+    const live = new LiveOnboardingEngine({ catalog, random: () => 0.25 });
+    const viewer = { did: null, unauthenticated: true } as const;
+    const explicit = { selections: [], queries: ["chicken news"], seedFollowDids: [seedDid] };
+    const lineups = [
+      catalog.solveBundle({ ...explicit, unauthenticated: true }),
+      await live.solveBundle(explicit, viewer),
+    ];
+    for (const lineup of lineups) {
+      expect(lineup.follows).toEqual([]);
+      expect(lineup.feeds.map((feed) => feed.uri)).toEqual([
+        `at://${TOPIC_LENS_PUBLISHER_DID}/app.bsky.feed.generator/topic-chickens-homestead`,
+      ]);
+    }
+
+    const unmatched = { selections: [], q: "!!!" };
+    expect(catalog.solveBundle({ ...unmatched, unauthenticated: true }).follows).toEqual([]);
+    expect((await live.solveBundle(unmatched, viewer)).follows).toEqual([]);
+    expect(catalog.solveBundle({ selections: [], unauthenticated: true }).follows.length).toBeGreaterThan(0);
+    expect((await live.solveBundle({ selections: [] }, viewer)).follows.length).toBeGreaterThan(0);
+  });
+
   test("getCatalog, listCommunities, and solveBundle wire Topic Lenses first and suppress polysemy noise", async () => {
     const bundle = buildTopicsSyntheticBundle();
     const catalog = new S17CatalogEngine(bundle);

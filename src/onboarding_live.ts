@@ -563,9 +563,10 @@ export class LiveOnboardingEngine {
     const pace = params.controls?.pace ?? "balanced";
     const repostTamer = params.controls?.originalsOnlyForHeavyReposters ?? true;
     const excluded = new Set(params.excludedDids ?? []);
-    const queryList = [...(params.queries ?? []), ...(params.q ? [params.q] : [])];
+    const queryList = [...(params.queries ?? []), params.q ?? ""].map((query) => query.trim()).filter(Boolean);
+    const allowDefaultScenes = queryList.length === 0;
     const effectiveSelections =
-      params.selections.length > 0 || queryList.length === 0
+      params.selections.length > 0 || allowDefaultScenes
         ? params.selections
         : queryList
             .flatMap((qStr) =>
@@ -573,7 +574,9 @@ export class LiveOnboardingEngine {
             )
             .slice(0, 4)
             .map((c) => ({ communityId: c.communityId, weight: 1 }));
-    const plan = planScenes(this.catalog, this.config, effectiveSelections, params.swipes ?? [], params.targetSize);
+    const plan = planScenes(
+      this.catalog, this.config, effectiveSelections, params.swipes ?? [], params.targetSize, allowDefaultScenes,
+    );
 
     interface Pick { communityId: number; member: IntelMemberEntry }
     const used = new Set<string>();

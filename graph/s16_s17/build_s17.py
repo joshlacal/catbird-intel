@@ -35,6 +35,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -683,9 +684,10 @@ def augment_card_centroids_npz(
     return out
 
 
-def link_inputs_cache(inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Resolve `inputs_dir` and `out_dir` to absolute paths and link cached files from `inputs_dir/cache`
-    into `out_dir/cache` using resolved targets (healing any prior broken relative symlinks)."""
+def link_inputs_cache(
+    inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Link existing cache entries across build directories using absolute targets."""
     out_dir = out_dir_raw.expanduser().resolve()
     inputs_dir = inputs_dir_raw.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -693,11 +695,15 @@ def link_inputs_cache(inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path) -
     cache_dir.mkdir(parents=True, exist_ok=True)
     if inputs_dir != out_dir and (inputs_dir / "cache").is_dir():
         for src_cf in (inputs_dir / "cache").iterdir():
+            if not src_cf.exists():
+                continue
             dst_cf = cache_dir / src_cf.name
             if dst_cf.is_symlink() and not dst_cf.exists():
-                dst_cf.unlink()
-            if not dst_cf.exists() and not dst_cf.is_symlink():
+                dst_cf.unlink(missing_ok=True)
+            try:
                 dst_cf.symlink_to(src_cf.resolve())
+            except FileExistsError:
+                continue
     return inputs_dir, out_dir, cache_dir
 
 
@@ -715,8 +721,7 @@ def persist_card_centroids_npz(
     cohf_canon: np.ndarray | None = None,
     coht_canon: np.ndarray | None = None,
 ) -> bool:
-    """Persist augmented `card_centroids.npz` both when `out_dir != inputs_dir` AND for in-place builds
-    whenever newly rescued canonical communities were appended."""
+    """Write the archive to a separate output or when an in-place build rescues communities."""
     augmented_npz = augment_card_centroids_npz(
         c_npz_data,
         canon_cids,
@@ -728,11 +733,12 @@ def persist_card_centroids_npz(
         cohf_canon=cohf_canon,
         coht_canon=coht_canon,
     )
-    if out_dir.resolve() == inputs_dir.resolve() and len(augmented_npz["cids"]) == len(c_npz_data["cids"]):
+    if out_dir == inputs_dir and len(augmented_npz["cids"]) == len(c_npz_data["cids"]):
         return False
-    tmp_npz = out_dir / ".card_centroids.tmp.npz"
-    np.savez(tmp_npz, **augmented_npz)
-    tmp_npz.replace(out_dir / "card_centroids.npz")
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp_dir:
+        tmp_npz = pathlib.Path(tmp_dir) / "card_centroids.npz"
+        np.savez(tmp_npz, **augmented_npz)
+        tmp_npz.replace(out_dir / "card_centroids.npz")
     return True
 
 

@@ -683,6 +683,59 @@ def augment_card_centroids_npz(
     return out
 
 
+def link_inputs_cache(inputs_dir_raw: pathlib.Path, out_dir_raw: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Resolve `inputs_dir` and `out_dir` to absolute paths and link cached files from `inputs_dir/cache`
+    into `out_dir/cache` using resolved targets (healing any prior broken relative symlinks)."""
+    out_dir = out_dir_raw.expanduser().resolve()
+    inputs_dir = inputs_dir_raw.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if inputs_dir != out_dir and (inputs_dir / "cache").is_dir():
+        for src_cf in (inputs_dir / "cache").iterdir():
+            dst_cf = cache_dir / src_cf.name
+            if dst_cf.is_symlink() and not dst_cf.exists():
+                dst_cf.unlink()
+            if not dst_cf.exists() and not dst_cf.is_symlink():
+                dst_cf.symlink_to(src_cf.resolve())
+    return inputs_dir, out_dir, cache_dir
+
+
+def persist_card_centroids_npz(
+    out_dir: pathlib.Path,
+    inputs_dir: pathlib.Path,
+    c_npz_data: dict[str, np.ndarray],
+    canon_cids: list[int],
+    *,
+    cp_canon: np.ndarray,
+    cf_canon: np.ndarray,
+    ct_canon: np.ndarray,
+    ctext_canon: np.ndarray | None = None,
+    cohp_canon: np.ndarray | None = None,
+    cohf_canon: np.ndarray | None = None,
+    coht_canon: np.ndarray | None = None,
+) -> bool:
+    """Persist augmented `card_centroids.npz` both when `out_dir != inputs_dir` AND for in-place builds
+    whenever newly rescued canonical communities were appended."""
+    augmented_npz = augment_card_centroids_npz(
+        c_npz_data,
+        canon_cids,
+        cp_canon=cp_canon,
+        cf_canon=cf_canon,
+        ct_canon=ct_canon,
+        ctext_canon=ctext_canon,
+        cohp_canon=cohp_canon,
+        cohf_canon=cohf_canon,
+        coht_canon=coht_canon,
+    )
+    if out_dir.resolve() == inputs_dir.resolve() and len(augmented_npz["cids"]) == len(c_npz_data["cids"]):
+        return False
+    tmp_npz = out_dir / ".card_centroids.tmp.npz"
+    np.savez(tmp_npz, **augmented_npz)
+    tmp_npz.replace(out_dir / "card_centroids.npz")
+    return True
+
+
 def deep_pool_pids(
     eff_sorted_pids: list[int],
     card_cands: list[int],
@@ -981,16 +1034,9 @@ def main() -> None:
         "(the top 25 verbatim, then deeper eligible accounts by effective score). 0 = off; no other output changes.",
     )
     args = ap.parse_args()
-    out_dir = pathlib.Path(args.out).expanduser()
-    inputs_dir = pathlib.Path(args.inputs_dir).expanduser() if args.inputs_dir else out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = out_dir / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    if inputs_dir != out_dir and (inputs_dir / "cache").is_dir():
-        for src_cf in (inputs_dir / "cache").iterdir():
-            dst_cf = cache_dir / src_cf.name
-            if not dst_cf.exists():
-                dst_cf.symlink_to(src_cf)
+    raw_out = pathlib.Path(args.out)
+    raw_in = pathlib.Path(args.inputs_dir) if args.inputs_dir else raw_out
+    inputs_dir, out_dir, cache_dir = link_inputs_cache(raw_in, raw_out)
 
     def resolve_input_file(filename: str) -> pathlib.Path:
         cand = out_dir / filename
@@ -2043,19 +2089,19 @@ def main() -> None:
         for idx_c, c_can in enumerate(canon_cids):
             if int(c_can) not in card_coh_map:
                 card_coh_map[int(c_can)] = (round(float(Cohp_canon[idx_c]), 4), round(float(Coht_canon[idx_c]), 4))
-        if out_dir != inputs_dir:
-            augmented_npz = augment_card_centroids_npz(
-                c_npz_data,
-                canon_cids,
-                cp_canon=Cp_canon,
-                cf_canon=Cf_canon,
-                ct_canon=Ct_canon,
-                ctext_canon=Ctext_canon,
-                cohp_canon=Cohp_canon,
-                cohf_canon=Cohf_canon,
-                coht_canon=Coht_canon,
-            )
-            np.savez(out_dir / "card_centroids.npz", **augmented_npz)
+        persist_card_centroids_npz(
+            out_dir,
+            inputs_dir,
+            c_npz_data,
+            canon_cids,
+            cp_canon=Cp_canon,
+            cf_canon=Cf_canon,
+            ct_canon=Ct_canon,
+            ctext_canon=Ctext_canon,
+            cohp_canon=Cohp_canon,
+            cohf_canon=Cohf_canon,
+            coht_canon=Coht_canon,
+        )
     else:
         canon_cards = stage_a_cards
 

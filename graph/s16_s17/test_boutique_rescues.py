@@ -143,3 +143,57 @@ def test_augment_card_centroids_npz_preserves_all_arrays_and_survives_reload(tmp
     }
     assert card_coh_map[4155] == (0.81, 0.66)
     assert card_coh_map[1639] == (0.77, 0.64)
+
+
+def test_inplace_persist_centroids_and_relative_cache_symlinks(tmp_path: pathlib.Path, monkeypatch) -> None:
+    import numpy as np
+
+    # 1. Relative --inputs-dir and --out resolve cache symlinks cleanly and heal broken relative links
+    monkeypatch.chdir(tmp_path)
+    in_rel = pathlib.Path("rel_inputs")
+    out_rel = pathlib.Path("rel_outputs")
+    (in_rel / "cache").mkdir(parents=True)
+    (in_rel / "cache/a_lists_sample.json").write_text('{"ok": true}')
+    (out_rel / "cache").mkdir(parents=True)
+    # Plant a dangling relative symlink simulating a broken prior run
+    (out_rel / "cache/a_lists_sample.json").symlink_to(pathlib.Path("rel_inputs/cache/a_lists_sample.json"))
+    assert not (out_rel / "cache/a_lists_sample.json").exists()
+
+    in_abs, out_abs, cache_abs = B.link_inputs_cache(in_rel, out_rel)
+    assert in_abs.is_absolute() and out_abs.is_absolute()
+    linked = cache_abs / "a_lists_sample.json"
+    assert linked.is_symlink() and linked.exists()
+    assert linked.read_text() == '{"ok": true}'
+    # Rerunning is idempotent (no FileExistsError)
+    B.link_inputs_cache(in_rel, out_rel)
+
+    # 2. In-place build (out_dir == inputs_dir) persists rescued centroids to card_centroids.npz
+    inplace_dir = tmp_path / "inplace"
+    inplace_dir.mkdir()
+    rng = np.random.default_rng(7)
+    base_npz = {
+        "cids": np.array([101], dtype=np.int32),
+        "mu_posts": rng.standard_normal(256).astype(np.float32),
+        "cent_posts": rng.standard_normal((1, 256)).astype(np.float32),
+        "cent_fused": rng.standard_normal((1, 256)).astype(np.float32),
+        "cent_t1": rng.standard_normal((1, 256)).astype(np.float32),
+        "coh_posts": np.array([0.70], dtype=np.float32),
+        "coh_t1": np.array([0.60], dtype=np.float32),
+    }
+    np.savez(inplace_dir / "card_centroids.npz", **base_npz)
+
+    wrote = B.persist_card_centroids_npz(
+        inplace_dir,
+        inplace_dir,
+        base_npz,
+        [101, 4155],
+        cp_canon=rng.standard_normal((2, 256)).astype(np.float32),
+        cf_canon=rng.standard_normal((2, 256)).astype(np.float32),
+        ct_canon=rng.standard_normal((2, 256)).astype(np.float32),
+        cohp_canon=np.array([0.70, 0.82], dtype=np.float32),
+        coht_canon=np.array([0.60, 0.68], dtype=np.float32),
+    )
+    assert wrote is True
+    reloaded = np.load(inplace_dir / "card_centroids.npz")
+    assert reloaded["cids"].tolist() == [101, 4155]
+    assert reloaded["coh_posts"].shape == (2,)

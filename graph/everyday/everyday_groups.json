@@ -1,0 +1,597 @@
+{
+  "specVersion": "everyday_groups_v1",
+  "notes": "Topic definitions for everyday-interest groups. Members are never listed here: build_everyday_groups.py selects them from what accounts post in the nightly export. Patterns are RE2 and matched case-insensitively against post text; 'exclude' removes a post from the topic count (polysemy guards).",
+  "globalExclude": [
+    "amzn\\.to|amazon\\.[a-z.]+/(dp|gp)|a\\.co/d/|etsy\\.com/listing|ebay\\.[a-z.]+/itm",
+    "#ad\\b|#affiliate|#sponsored|affiliate link|use code [a-z0-9]+|\\bonly \\$\\d|\\b\\d+% off\\b|free shipping|shop now|buy now|on sale now|link in bio",
+    "is hiring|job alert|apply now|#job",
+    "/products?/|\\bavailable now\\b|\\bfor sale\\b|\\bpre-?orders?\\b|\\bcommissions? (open|available)\\b|\\bshop (now|the|my|our)\\b",
+    "#nsfw|\\bnsfw\\b|🔞|\\bonlyfans\\b",
+    "\\bwishlist\\b|\\bon steam\\b|\\bkickstarter\\b|\\b#?vtuber\\b",
+    "#wipsnips|#writingcommunity|#writesky|#amwriting|\\bkindle unlimited\\b|\\bfree on kindle\\b|\\bfind the series\\b|\\b1st free\\b|\\bbook \\d\\b",
+    "\\(ad\\)|#ad\\b|\\baffiliate\\b|joylink\\.io|\\b(we'?re|now|currently) hiring\\b|\\bemployer of the day\\b",
+    "\\bcreated with ai\\b|\\bai[- ]generated\\b|\\bai assistance\\b",
+    "\\broses are red\\b|\\bsluts?\\b"
+  ],
+  "scenes": [
+    {
+      "sceneSlug": "home-garden-homestead",
+      "sceneTitle": "Home & Garden",
+      "macroCategory": "cities_craft_food",
+      "symbolName": "house.fill"
+    },
+    {
+      "sceneSlug": "kitchen-crafts",
+      "sceneTitle": "Baking, Cooking & Crafts",
+      "macroCategory": "cities_craft_food",
+      "symbolName": "frying.pan.fill"
+    },
+    {
+      "sceneSlug": "cozy-tv-holiday-movies",
+      "sceneTitle": "Cozy TV, Holiday Movies & Period Drama",
+      "macroCategory": "film_tv_anime",
+      "symbolName": "tv.fill"
+    }
+  ],
+  "groups": [
+    {
+      "key": "home-decor",
+      "scene": "home-garden-homestead",
+      "title": "Home decor, homemaking and DIY",
+      "description": "Decorating, homemaking routines and fixing up the house: room makeovers, thrift finds, pantry days and DIY projects.",
+      "symbolName": "sofa.fill",
+      "include": [
+        "\\binterior (design|designer|decor|styling)\\b",
+        "(^|[^#\\w])home ?decor\\b",
+        "\\b(living room|bedroom|kitchen|bathroom|nursery|guest room|front porch) (makeover|refresh|redo|reveal|decor)\\b",
+        "\\b(thrifted|thrift store|vintage|antique) (finds?|decor|lamp|chair|dresser|furniture|haul)\\b",
+        "\\bgallery wall\\b",
+        "\\bwallpaper(ed)? (the|our|my|in)\\b",
+        "\\b(paint|accent) (colou?r|wall)s? (for|in) (the|our|my)\\b",
+        "\\bdecorat(ed|ing) (the|our|my) (house|home|tree|mantel|porch|living room|front door|bedroom)\\b",
+        "\\b(our|my) (mantel|mantle|tablescape|centerpiece)s?\\b|\\bthe (mantel|tablescape|centerpiece)\\b",
+        "\\b(our|my) (christmas|holiday|fall|autumn) (decor|decorations)\\b|\\b(christmas|holiday|fall|autumn) decorating\\b",
+        "\\bhomemaking\\b|\\b(a|full-time|stay at home|stay-at-home) homemaker\\b",
+        "\\b(cleaning|laundry|chore) (routine|schedule|list|chart)s?\\b",
+        "\\b(organiz(ed|ing)|decluttered|decluttering|reorganized) (the|my|our) (pantry|closet|garage|kitchen|drawers?|house|home|linen closet|cupboards?)\\b",
+        "\\bpantry (stock|staples|organization|shelves|restock)\\b",
+        "\\bmeal (plan|planning|prep)\\b",
+        "\\bfrugal (living|tip|tips|meals?|home|life)\\b",
+        "\\bslow living\\b",
+        "\\bhome ?keeping\\b",
+        "\\b(home|house|kitchen|bathroom|basement|attic) (renovation|reno|remodel|project)s?\\b",
+        "\\bdiy (project|shelf|shelves|table|bench|headboard|bookcase|cabinet|renovation|home|repair)s?\\b",
+        "\\b(refinished|reupholstered|repainted|regrouted|retiled) (the|a|an|my|our|this)\\b",
+        "\\b(our|my) (old|historic|victorian|craftsman|1920s|1930s|1950s) (house|home|bungalow)\\b",
+        "\\b(our|my) fixer[- ]upper\\b"
+      ],
+      "exclude": [
+        "\\b(software|ui|ux|game|level|systems?) design\\b",
+        "\\bminecraft\\b",
+        "\\bsims ?4?\\b",
+        "\\banimal crossing\\b",
+        "\\b(19|20)\\d\\d: ",
+        "\\bposter\\b",
+        "\\btattoo",
+        "\\b(code|server|database|kubernetes)\\b",
+        "\\bhousekeeping (note|update|announcement)\\b",
+        "\\b(code|software|refactor|repo|pull request|commit)\\b",
+        "\\bsims\\b",
+        "\\$\\d{2,3},\\d{3}|\\bzillow\\b|\\brealtor\\b|\\blisting\\b",
+        "\\bnovel\\b|\\bkindle\\b|\\bebook\\b|\\bfree book\\b|\\bpaperback\\b",
+        "\\bfaucets?\\b.*\\b(vs|compare)\\b",
+        "\\buniversal studios\\b|\\bdisney(land| world)?\\b|\\btheme park\\b|\\bparadise pier\\b|#universal",
+        "\\bfaucets?\\b|\\bshower (systems?|valves?)\\b"
+      ],
+      "searchTerms": [
+        "home decor",
+        "interior design",
+        "interior decorator",
+        "decorating",
+        "decor",
+        "home styling",
+        "thrifting",
+        "vintage decor",
+        "christmas decorating",
+        "holiday decor",
+        "farmhouse",
+        "cottagecore",
+        "homemaking",
+        "homemaker",
+        "home life",
+        "housekeeping",
+        "cleaning",
+        "organizing",
+        "declutter",
+        "meal planning",
+        "frugal living",
+        "slow living",
+        "household",
+        "diy",
+        "home improvement",
+        "renovation",
+        "remodel",
+        "old house",
+        "fixer upper",
+        "woodworking",
+        "home repair",
+        "home projects"
+      ],
+      "minHits": 3,
+      "excludeBio": [
+        "\\bcatalog(ue)?s?\\b",
+        "\\b(furniture|decor|interiors?) (store|shop|brand|company)\\b",
+        "\\b(fixtures|showroom|top brands)\\b",
+        "\\bgod worship\\b"
+      ]
+    },
+    {
+      "key": "vegetable-gardening",
+      "scene": "home-garden-homestead",
+      "title": "Vegetable gardens, backyard chickens and homesteading",
+      "description": "Vegetable gardening, backyard hens and ducks, putting up jars and small-farm life.",
+      "symbolName": "carrot.fill",
+      "include": [
+        "\\b(vegetable|veg|veggie|kitchen|food) (garden|gardening|patch|beds?)\\b",
+        "\\ballotment\\b",
+        "\\braised beds?\\b",
+        "\\b(tomatoes|peppers|zucchini|courgettes|squash|potatoes|garlic|beans|lettuce|kale|cucumbers) (are|in|from|coming|harvest|plants|seedlings)\\b",
+        "\\b(harvest|harvested) (today|from the garden|this morning|basket)\\b",
+        "\\bcompost(ing)? (bin|heap|pile)\\b",
+        "\\bgrow (your|my|our) own\\b|\\bgyo\\b",
+        "\\b(my|our|the|in the) greenhouse\\b|\\bpolytunnel\\b",
+        "\\b(seed starting|sowed|sowing|direct sow|transplanted|potted up)\\b|\\b(tomato|pepper|chilli|chili|veg|veggie) seedlings\\b",
+        "\\bbackyard (chickens?|hens?|flock|poultry|ducks?)\\b",
+        "\\b(chicken|hen) (coop|run|keeping|keeper|keepers|flock|math)\\b",
+        "\\b(laying|broody|rescue|ex-batt|silkie|orpington|bantam|wyandotte|leghorn|australorp) (hens?|chickens?)\\b",
+        "\\b(silkies|orpingtons|bantams|wyandottes|australorps|leghorns|brahmas|marans)\\b",
+        "\\b(chicks|ducklings|poults) (hatched|arrived|are here)\\b",
+        "\\bfresh eggs (from|this)\\b|\\begg count\\b|\\bfirst egg\\b",
+        "\\bpoultry keep(ing|er|ers)\\b",
+        "\\b(our|my) (ducks|geese|guinea fowl|quail)\\b",
+        "\\b(kidding|lambing|farrowing) season\\b",
+        "\\b(canning|pressure canning|water bath|preserving|pickling|fermenting|dehydrating) (season|day|tomatoes|peaches|beans|jam|jars)\\b",
+        "\\bput up \\d+ (jars|quarts|pints)\\b",
+        "\\bfarm (life|chores|kitchen|stand|dog)\\b",
+        "\\bhomestead(ing|ers?)\\b|\\bon (the|our|my) homestead\\b|\\bhomestead (life|kitchen|garden|update|chores)\\b",
+        "\\b(our|my) (goats|sheep|lambs|pigs|cows|cattle|alpacas|donkeys|bees|hives|ducks|geese)\\b",
+        "\\b(our|my) (beehives?|apiary)\\b|\\bhoney harvest\\b",
+        "\\bhobby farm\\b|\\b(our|my) small ?holding\\b",
+        "\\b(my|our) (chickens|hens|flock|girls)\\b.{0,60}\\b(eggs?|coop|run|laying|roost|scratch|molt|broody|chicks)\\b"
+      ],
+      "exclude": [
+        "\\bstardew\\b",
+        "\\bminecraft\\b",
+        "\\bgrow a garden\\b",
+        "\\bmadison square garden\\b",
+        "\\bolive garden\\b",
+        "\\bcannabis\\b|#cannabiscommunity|\\bweed\\b|\\bgrow tent\\b",
+        "\\b(fried|roast|rotisserie|grilled|buffalo|butter|jerk|popcorn|teriyaki|lemon) chicken\\b",
+        "\\bchicken (nuggets?|sandwich|wings?|tenders?|soup|salad|curry|breast|thighs|parm|recipe|dinner|stock|broth)\\b",
+        "\\brooster teeth\\b",
+        "\\b(anaheim|oregon|mighty) ducks\\b",
+        "\\bchicken (little|run|joe)\\b",
+        "\\bchickenhawk\\b|\\bchicken hawk\\b",
+        "\\bfarming sim",
+        "\\bfarm bill\\b",
+        "\\bfactory farm",
+        "\\bhomestead[- ]miami\\b|\\bnascar\\b|\\bspeedway\\b|\\bsouth park\\b",
+        "\\banimal welfare\\b|\\bintergroup\\b|\\bcommissioner\\b",
+        "\\bcages?\\b|\\befsa\\b|\\bbroilers?\\b|\\bfactory farm|\\bsmallholder farmers\\b|\\blivestock (policy|sector)\\b|\\bwebinar\\b",
+        "\\bgreenhouse gas|\\bemissions\\b|\\bnet zero\\b|\\bcop\\d\\d\\b",
+        "\\b(incentive|prep|teacher|state|federal|budget|funding) allotment\\b|\\ballotment (funding|program|money)\\b",
+        "#prepping|#survival|\\bpreparedness\\b|\\bwater freedom\\b",
+        "\\bgrow your own records\\b|\\bkitchen garden gigs?\\b"
+      ],
+      "searchTerms": [
+        "vegetable gardening",
+        "veg garden",
+        "kitchen garden",
+        "allotment",
+        "raised beds",
+        "growing food",
+        "seed starting",
+        "tomatoes",
+        "grow your own",
+        "gardening",
+        "garden",
+        "chickens",
+        "backyard chickens",
+        "chicken keeping",
+        "hens",
+        "poultry",
+        "ducks",
+        "eggs",
+        "chicken coop",
+        "flock",
+        "chicken news",
+        "quail",
+        "homesteading",
+        "homestead",
+        "small farm",
+        "hobby farm",
+        "smallholding",
+        "goats",
+        "canning",
+        "preserving",
+        "beekeeping",
+        "farm life",
+        "self sufficiency"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "flower-gardening",
+      "scene": "home-garden-homestead",
+      "title": "Flower gardens and cottage gardening",
+      "description": "Gardeners sharing what's blooming: roses, perennials, bulbs, cottage borders, containers and garden visits.",
+      "symbolName": "camera.macro",
+      "include": [
+        "\\b(flower|cottage|rose|perennial|cutting|front|back) (garden|gardens|border|bed|beds)\\b",
+        "\\b(roses|peonies|hydrangeas|dahlias|tulips|daffodils|alliums|clematis|lavender|foxgloves|hellebores|snowdrops) (are|in|blooming|out|from)\\b",
+        "\\bin (full )?bloom\\b",
+        "\\b(deadheading|planting bulbs|bulb planting|divided my|potting on)\\b",
+        "\\bgarden (today|this morning|update|visit|centre|center)\\b",
+        "\\bnative (plants?|garden|wildflowers)\\b|\\bpollinator garden\\b",
+        "\\bgardening\\b"
+      ],
+      "exclude": [
+        "\\bstardew\\b",
+        "\\bminecraft\\b",
+        "\\bgrow a garden\\b",
+        "\\bmadison square garden\\b",
+        "\\bolive garden\\b",
+        "\\bbeer garden\\b",
+        "\\bgarden (state|party|leave)\\b"
+      ],
+      "searchTerms": [
+        "flower gardening",
+        "flowers",
+        "cottage garden",
+        "roses",
+        "perennials",
+        "bulbs",
+        "blooms",
+        "garden",
+        "gardening",
+        "gardeners",
+        "dahlias"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "home-baking",
+      "scene": "kitchen-crafts",
+      "title": "Home bakers",
+      "description": "Home bakers sharing cakes, cookies, pies and bread from their own kitchens: recipes, bakes that worked and ones that didn't.",
+      "symbolName": "birthday.cake.fill",
+      "include": [
+        "\\b(baked|baking|made) (a|some|my|our|these|this|the) (cake|cookies|pie|bread|loaf|scones|muffins|brownies|cupcakes|biscuits|rolls|tart|cheesecake)\\b",
+        "\\bsourdough\\b",
+        "\\b(christmas|holiday) baking\\b|\\bcookie (swap|baking|decorating)\\b",
+        "\\b(pie crust|bread dough|cake batter|buttercream|royal icing|banana bread)\\b",
+        "\\bfresh out of the oven\\b",
+        "\\bbake ?off\\b.{0,40}\\b(attempt|recreat|tried)\\b",
+        "\\bhome ?baker\\b"
+      ],
+      "exclude": [
+        "\\bhalf[- ]baked\\b",
+        "\\bbaked in\\b",
+        "\\bwake and bake\\b"
+      ],
+      "searchTerms": [
+        "baking",
+        "home baking",
+        "bakers",
+        "cakes",
+        "cookies",
+        "pies",
+        "bread",
+        "sourdough",
+        "christmas baking",
+        "desserts"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "home-cooking",
+      "scene": "kitchen-crafts",
+      "title": "Home cooks and family recipes",
+      "description": "Everyday home cooking: what's for dinner, family recipes, soups and slow-cooker meals, cookbooks and cooking for the people you love.",
+      "symbolName": "fork.knife",
+      "include": [
+        "\\b(made|making|cooked|cooking) (dinner|supper|soup|stew|chili|casserole|lasagna|pot roast|curry|risotto) (tonight|today|for)\\b",
+        "\\bwhat'?s for dinner\\b|\\btonight'?s dinner\\b",
+        "\\b(family|grandma'?s|grandmother'?s|mom'?s|my mother'?s|nana'?s) recipe\\b",
+        "\\b(crock ?pot|slow cooker|instant pot|dutch oven|cast iron) (meal|recipe|dinner|chili|soup|roast|is)\\b",
+        "\\bhome ?cook(ing|ed)\\b",
+        "\\bcookbook\\b",
+        "\\brecipe (below|in alt|in replies|thread|card)\\b"
+      ],
+      "exclude": [
+        "\\bcooking the books\\b",
+        "\\bcooked up a (scheme|plan)\\b",
+        "\\blet him cook\\b",
+        "\\bwe'?re cooked\\b",
+        "\\b(ai|llm|coding|code|python|prompt|prompts|developer|copilot|claude|chatgpt)\\b",
+        "\\bfan-?run\\b|\\bzine\\b"
+      ],
+      "searchTerms": [
+        "cooking",
+        "home cooking",
+        "recipes",
+        "family recipes",
+        "dinner",
+        "soups",
+        "slow cooker",
+        "cookbooks",
+        "comfort food",
+        "food"
+      ],
+      "minHits": 3,
+      "excludeBio": [
+        "\\b(developer|programmer|engineer|ai consult\\w*)\\b",
+        "\\bfan-?run\\b"
+      ]
+    },
+    {
+      "key": "quilting-sewing",
+      "scene": "kitchen-crafts",
+      "title": "Quilters and home sewists",
+      "description": "Quilters and home sewists sharing quilt tops, fabric pulls, finished garments, mending and works in progress.",
+      "symbolName": "scissors",
+      "include": [
+        "\\bquilt(s|ing|ed|er|ers)?\\b",
+        "\\b(sewing|sewed|sewn) (machine|room|project|a|my|the|this)\\b",
+        "\\b(dressmaking|sewcialist|memade|me made|handsewn|hand sewn)\\b",
+        "\\b(mending|visible mending)\\b",
+        "\\bembroider(y|ed|ing)\\b|\\bcross[- ]stitch\\b",
+        "\\b(fat quarters?|bias tape|bobbin|seam allowance|sewing pattern|fabric stash|fabric haul)\\b"
+      ],
+      "exclude": [
+        "\\bpatchwork (of|approach|legislation|policy|fix)\\b",
+        "\\bsewn up\\b",
+        "\\bsewing (discord|division|doubt|confusion|chaos)\\b",
+        "\\b(microsoft|azure|power ?bi|data|sql|fabric (capacity|workspace|lakehouse))\\b",
+        "\\bquilt fabric\\b.*https?://|\\bcollections/"
+      ],
+      "searchTerms": [
+        "quilting",
+        "quilts",
+        "quilters",
+        "sewing",
+        "sewists",
+        "dressmaking",
+        "embroidery",
+        "cross stitch",
+        "mending",
+        "fabric",
+        "crafts"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "yarn-crafts",
+      "scene": "kitchen-crafts",
+      "title": "Knitters and crocheters",
+      "description": "Knitting and crochet: finished objects, works in progress, yarn hauls, patterns and cozy handmade gifts.",
+      "symbolName": "circle.hexagongrid.fill",
+      "include": [
+        "\\bknit(ting|ted|ter|ters)?\\b",
+        "\\bcrochet(ing|ed|er|ers)?\\b",
+        "\\b(yarn|skein|stitch marker|amigurumi|granny squares?)\\b",
+        "\\b(wip|fo) (wednesday|friday|update)\\b",
+        "\\bcast on\\b|\\bcast off\\b|\\bbound off\\b|\\bfrogged\\b"
+      ],
+      "exclude": [
+        "\\bclose[- ]knit\\b",
+        "\\btightly knit\\b",
+        "\\bknit together (by|the)\\b"
+      ],
+      "searchTerms": [
+        "knitting",
+        "crochet",
+        "yarn",
+        "knitters",
+        "crocheters",
+        "fiber arts",
+        "amigurumi",
+        "handmade",
+        "crafts"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "hallmark-holiday-movies",
+      "scene": "cozy-tv-holiday-movies",
+      "title": "Hallmark and holiday movie fans",
+      "description": "Fans watching and talking about Hallmark, Great American Family and Lifetime movies: Countdown to Christmas, cozy rom-coms and holiday movie nights.",
+      "symbolName": "gift.fill",
+      "include": [
+        "\\bhallmark (movie|movies|channel|christmas|mystery|mysteries|original|countdown|romance|film|films|star|actor|actress)\\b",
+        "\\b(a|another|this|the|new|tonight'?s|today'?s|latest) hallmark\\b",
+        "\\bcountdown to christmas\\b",
+        "\\bgreat american (family|christmas)\\b|\\bgaf movie\\b",
+        "\\blifetime (christmas )?movies?\\b|\\bit'?s a wonderful lifetime\\b",
+        "\\b(christmas|holiday) (movie|movies|rom-?com|rom-?coms|movie night|movie marathon)\\b",
+        "\\bhallmarkies\\b|\\bmiraclesofchristmas\\b"
+      ],
+      "exclude": [
+        "\\bhallmark (of|card|cards|store|stores)\\b",
+        "\\bhallmarks of\\b",
+        "\\bis a hallmark\\b"
+      ],
+      "searchTerms": [
+        "hallmark",
+        "hallmark movies",
+        "hallmark channel",
+        "christmas movies",
+        "holiday movies",
+        "lifetime movies",
+        "great american family",
+        "countdown to christmas",
+        "rom coms",
+        "cozy movies",
+        "tv movies"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "cozy-mysteries-british-tv",
+      "scene": "cozy-tv-holiday-movies",
+      "title": "Cozy mysteries and British TV",
+      "description": "Viewers of comfort detective shows and British TV: Midsomer, Vera, Father Brown, Murder She Wrote, Death in Paradise, Acorn and BritBox.",
+      "symbolName": "magnifyingglass",
+      "include": [
+        "\\bcozy myster(y|ies)\\b|\\bcosy crime\\b|\\bcosy myster(y|ies)\\b",
+        "\\b(acorn ?tv|britbox|masterpiece myster)\\b",
+        "\\b(agatha christie|miss fisher)\\b",
+        "\\b(midsomer murders|father brown|murder,? she wrote|death in paradise|vera stanhope|shakespeare (and|&) hathaway|grantchester|miss marple|hercule poirot|inspector lynley|all creatures great (and|&) small|doc martin|the madame blanc mysteries|bergerac|inspector morse)\\b",
+        "#(midsomer|fatherbrown|deathinparadise|endeavour|grantchester|vera|ludwig|poirot)\\b",
+        "\\b(watching|rewatching|binged?|binging|new episode of|series of) (endeavour|vera|ludwig|morse|poirot)\\b"
+      ],
+      "exclude": [
+        "\\bvera (wang|bradley|lynn|rubin)\\b",
+        "\\bpoirot (graph|analysis)\\b",
+        "\\bspace shuttle\\b|\\bnasa\\b|\\bmorse code\\b|\\bwikiart\\b"
+      ],
+      "searchTerms": [
+        "cozy mysteries",
+        "cosy crime",
+        "british tv",
+        "murder mystery",
+        "midsomer murders",
+        "father brown",
+        "vera",
+        "acorn",
+        "britbox",
+        "agatha christie",
+        "detective shows",
+        "mystery shows"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "period-drama",
+      "scene": "cozy-tv-holiday-movies",
+      "title": "Period drama fans",
+      "description": "Fans of period and costume drama: Bridgerton, Downton Abbey, Call the Midwife, Outlander, The Gilded Age and Jane Austen adaptations.",
+      "symbolName": "crown.fill",
+      "include": [
+        "\\bperiod dramas?\\b|\\bcostume dramas?\\b",
+        "\\bjane austen\\b|\\bpride (and|&) prejudice\\b",
+        "\\b(bridgerton|downton abbey|call the midwife|the gilded age|poldark|sanditon|the buccaneers|queen charlotte|when calls the heart|little house on the prairie|anne with an e)\\b",
+        "#outlander\\b|\\boutlander (season|episode|finale|fans?|starz|tv)\\b|\\b(jamie|claire) fraser\\b",
+        "\\bnorth (and|&) south\\b.{0,40}\\b(gaskell|thornton|bbc|armitage)\\b"
+      ],
+      "exclude": [
+        "\\bmorrowind\\b|\\bmet police\\b|\\bneighbourhood alert\\b",
+        "\\bmovie ?challenge\\b"
+      ],
+      "searchTerms": [
+        "period drama",
+        "costume drama",
+        "bridgerton",
+        "downton abbey",
+        "call the midwife",
+        "outlander",
+        "gilded age",
+        "jane austen",
+        "when calls the heart",
+        "historical drama"
+      ],
+      "minHits": 3
+    },
+    {
+      "key": "soaps-daytime-tv",
+      "scene": "cozy-tv-holiday-movies",
+      "title": "Soap opera and daytime TV fans",
+      "description": "Fans following daytime soaps and talk: General Hospital, The Young and the Restless, Days of Our Lives, The Bold and the Beautiful, Coronation Street and EastEnders.",
+      "symbolName": "heart.text.square.fill",
+      "include": [
+        "\\b(general hospital|young (and|&) the restless|days of our lives|bold (and|&) the beautiful|coronation street|corrie|eastenders|emmerdale|hollyoaks|home (and|&) away|beyond the gates)\\b",
+        "\\bsoap opera(s)?\\b|\\bdaytime (tv|soaps?|emmys?)\\b",
+        "\\b#?(gh|yr|dool|bb)(fam|chat)\\b"
+      ],
+      "exclude": [
+        "\\bsoap opera of (the|a|this)\\b",
+        "\\bpolitical soap opera\\b"
+      ],
+      "searchTerms": [
+        "soap operas",
+        "soaps",
+        "daytime tv",
+        "general hospital",
+        "young and the restless",
+        "days of our lives",
+        "bold and the beautiful",
+        "coronation street",
+        "eastenders",
+        "emmerdale"
+      ],
+      "minHits": 3
+    }
+  ],
+  "rehome": [
+    {
+      "communityId": 4155,
+      "expectTitle": "Interior design and architecture",
+      "scene": "home-garden-homestead",
+      "addSearchTerms": [
+        "homemaking",
+        "homemaker",
+        "home decorating",
+        "decorating",
+        "home projects",
+        "diy home",
+        "home organization",
+        "cozy home",
+        "farmhouse decor"
+      ]
+    },
+    {
+      "communityId": 1468,
+      "expectTitle": "UK and US home gardeners",
+      "scene": "home-garden-homestead"
+    },
+    {
+      "communityId": 4607,
+      "expectTitle": "Orchid, succulent & houseplant growers",
+      "scene": "home-garden-homestead"
+    },
+    {
+      "communityId": 5630,
+      "expectTitle": "Flower farmers and dahlia growers",
+      "scene": "home-garden-homestead"
+    },
+    {
+      "communityId": 6068,
+      "expectTitle": "Beekeepers and home growers",
+      "scene": "home-garden-homestead"
+    },
+    {
+      "communityId": 2560,
+      "expectTitle": "Native plant gardeners",
+      "scene": "home-garden-homestead"
+    },
+    {
+      "communityId": 2311,
+      "expectTitle": "Home cooking and sourdough baking",
+      "scene": "kitchen-crafts"
+    },
+    {
+      "communityId": 623,
+      "expectTitle": "Knitting and fiber arts",
+      "scene": "kitchen-crafts"
+    }
+  ],
+  "globalExcludeBio": [
+    "\\bnsfw\\b|🔞|\\b18\\+|minors dni|\\bonlyfans\\b|\\bfansly\\b",
+    "\\bbot\\b|\\bautomated\\b|\\bauto-?post(s|ed|ing)?\\b|\\bposts? (random|daily) (pages|images|pictures)\\b",
+    "myshopify|\\bwholesale\\b|\\bships worldwide\\b|\\bfree shipping\\b|\\bshop (now|online)\\b|\\bonline (store|shop)\\b|\\bwe (sell|make|offer)\\b",
+    "\\brandomly generated\\b|\\bfan account of\\b|\\bi post an? (excerpt|image|page|painting)\\b|\\bdaily (screencaps|caps)\\b",
+    "\\b(we|i) sell\\b|\\bsells\\b|\\baffordable\\b.*\\b(fabrics?|furniture|decor)\\b",
+    "^\\S*bot\\.|\\bposts from\\b|\\bcrypto\\b",
+    "\\breal estate\\b|\\brealtor\\b"
+  ]
+}

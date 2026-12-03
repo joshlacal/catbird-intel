@@ -88,6 +88,9 @@ export const CANONICAL_TOPIC_LENSES: readonly TopicLensSpec[] = [
       /\barchitects?\b/i,
       /\barchitectural\s+(?:historians?|photographers?)\b/i,
       /\bbuilt\s+environment\b/i,
+      /\bhome\s+decor\b|\bdecorators?\b|\bdecorating\b/i,
+      /\bdiy\s+home\b|\bhome\s+projects\b/i,
+      /\bhomemaking\b/i,
     ],
     communityExcludePatterns: [
       /\b(?:software|cloud|aws|serverless|agile|systems?\s+programming|compilers?|kubernetes|devops)\b/i,
@@ -199,6 +202,7 @@ export const CANONICAL_TOPIC_LENSES: readonly TopicLensSpec[] = [
       /\bbackyard\s+chickens?\b|\bpoultry\b|\bhomestead\w*/i,
       /\bsustainable\s+food\s+systems?\s*&\s*farming\b/i,
       /\bsmall\s+farmers?\b/i,
+      /\bsmall\s+farms?\b/i,
     ],
     communityExcludePatterns: [
       /\brooster\s+teeth\b/i,
@@ -303,6 +307,9 @@ export const CANONICAL_TOPIC_LENSES: readonly TopicLensSpec[] = [
       /\bsurvivor\b.*\breality\b|\bbig\s+brother\b/i,
       /\bbravo\b|\breality\s+tv\b|\breal\s+housewives\b/i,
       /\bdoctor\s+who\b.*\bcomedy\b|\btaskmaster\b/i,
+      /\bhallmark\b|\bholiday\s+movies?\b|\bchristmas\s+movies?\b/i,
+      /\bcozy\s+myster\w*|\bbritish\s+tv\b|\bperiod\s+dramas?\b/i,
+      /\bsoap\s+operas?\b|\bdaytime\s+tv\b/i,
     ],
     communityExcludePatterns: [
       /\bvampire\s+survivors\b|\bsurvival\s+games?\b/i,
@@ -392,6 +399,7 @@ export const CANONICAL_TOPIC_LENSES: readonly TopicLensSpec[] = [
       /\bfood,\s*cooking\s+and\s+recipes\b/i,
       /\bfood\s+writers?\s+and\s+critics?\b/i,
       /\brecipe\s+bloggers?\b|\bcookbook\s+authors?\b/i,
+      /\bhome\s+(?:bakers?|cooks?)\b|\bfamily\s+recipes\b/i,
     ],
     communityExcludePatterns: [],
     excludedMacroCategories: ["software_ai_tech", "games_interactive", "sports_motorsport"],

@@ -79,33 +79,48 @@ def eg2_tokenizer(model: Any) -> Any:
     return getattr(tok, "tokenizer", tok)
 
 
-def embed_texts_eg2(model: Any, prompt: str, texts: list[str], batch_size: int = 128) -> tuple[np.ndarray, dict[str, Any]]:
-    """Embed texts with EG2 in bf16, length-sorted for optimal L4 utilization, returning L2-normalized (N, 256) fp32."""
+def embed_texts_eg2(
+    model: Any,
+    prompt: str,
+    texts: list[str],
+    batch_size: int = 256,
+    log_chunk: int = 250000,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Embed texts with EG2 in bf16 in progress-logged chunks, returning L2-normalized (N, 256) fp32."""
     import torch
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     t0 = time.monotonic()
+    n = len(texts)
+    out = np.empty((n, DIMS), dtype=np.float32)
+    step = log_chunk if (log_chunk > 0 and n > log_chunk) else max(n, 1)
     with torch.inference_mode():
-        raw = model.encode(
-            texts,
-            prompt=prompt,
-            batch_size=batch_size,
-            convert_to_numpy=True,
-            normalize_embeddings=False,
-            show_progress_bar=False,
-        )
+        for start in range(0, n, step):
+            end = min(start + step, n)
+            raw = model.encode(
+                texts[start:end],
+                prompt=prompt,
+                batch_size=batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=False,
+                show_progress_bar=False,
+            )
+            vecs = raw[:, :DIMS].astype(np.float32, copy=False)
+            norms = np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+            unit = vecs / norms
+            if not np.all(np.isfinite(unit)):
+                raise ValueError(f"EG2 produced non-finite embeddings in slice {start}:{end}")
+            out[start:end] = unit
+            if n > step:
+                el = max(time.monotonic() - t0, 1e-6)
+                print(f"[job-b-eg2] embedded {end:,}/{n:,} posts ({end / el:.1f} p/s, {el:.1f}s)", flush=True)
     secs = max(time.monotonic() - t0, 1e-6)
-    vecs = raw[:, :DIMS].astype(np.float32, copy=False)
-    norms = np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
-    unit = vecs / norms
-    if not np.all(np.isfinite(unit)):
-        raise ValueError("EG2 produced non-finite embeddings")
     peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2) if torch.cuda.is_available() else 0.0
-    return unit, {
-        "rows": len(texts),
+    return out, {
+        "rows": n,
         "seconds": round(secs, 2),
-        "posts_per_sec": round(len(texts) / secs, 1),
+        "posts_per_sec": round(n / secs, 1),
         "batch_size": batch_size,
         "peak_vram_gb": peak_vram_gb,
     }
@@ -203,12 +218,16 @@ def distill_static_mlp(
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     t0 = time.monotonic()
-    # Tokenize once on CPU
-    enc_all = tokenizer(texts, padding="max_length", truncation=True, max_length=max_length, return_tensors="np")
-    raw_ids = enc_all["input_ids"]
-    raw_mask = enc_all["attention_mask"]
-
+    # Chunked tokenization directly into compact int32/uint8 arrays (keeps 3M-post host RAM <1.5 GB)
     n = len(texts)
+    raw_ids = np.empty((n, max_length), dtype=np.int32)
+    raw_mask = np.empty((n, max_length), dtype=np.uint8)
+    tok_chunk = 100_000
+    for s in range(0, n, tok_chunk):
+        e = min(s + tok_chunk, n)
+        enc = tokenizer(texts[s:e], padding="max_length", truncation=True, max_length=max_length, return_tensors="np")
+        raw_ids[s:e] = enc["input_ids"].astype(np.int32, copy=False)
+        raw_mask[s:e] = enc["attention_mask"].astype(np.uint8, copy=False)
     n_val = max(256, int(n * val_frac))
     n_train = n - n_val
 
@@ -222,51 +241,71 @@ def distill_static_mlp(
         np.save(out_dir / "mu_posts.npy", applied_mu)
 
     # Build frequency-pruned Bluesky vocab map from train split only (0=PAD, 1=UNK, 2..V-1=top subwords)
-    counts = collections.Counter(raw_ids[:n_train][raw_mask[:n_train] > 0].tolist())
-    top_toks = [tok for tok, _ in counts.most_common(compact_vocab - 2)]
-    vocab_map = {tok: idx + 2 for idx, tok in enumerate(top_toks)}
+    # Vectorized NumPy bincount + LUT handles 3M+ posts in <0.5s instead of slow nested Python loops.
+    train_active = raw_ids[:n_train][raw_mask[:n_train] > 0]
+    uniq_ids, uniq_cnts = np.unique(train_active, return_counts=True)
+    top_order = np.argsort(-uniq_cnts)[: max(compact_vocab - 2, 1)]
+    top_toks = uniq_ids[top_order].tolist()
+    vocab_map = {int(tok): idx + 2 for idx, tok in enumerate(top_toks)}
     actual_vocab = len(vocab_map) + 2
 
-    def remap(arr: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        out = np.zeros_like(arr, dtype=np.int64)
-        for r in range(arr.shape[0]):
-            for c in range(arr.shape[1]):
-                if mask[r, c]:
-                    out[r, c] = vocab_map.get(int(arr[r, c]), 1)
-        return out
+    max_raw_id = int(raw_ids.max()) if raw_ids.size else 0
+    lut = np.ones(max_raw_id + 1, dtype=np.int32)
+    lut[0] = 0
+    for orig_id, compact_id in vocab_map.items():
+        if orig_id <= max_raw_id:
+            lut[orig_id] = compact_id
+    mapped_ids = np.where(raw_mask > 0, lut[raw_ids], 0).astype(np.int32, copy=False)
+    mask_u8 = (raw_mask > 0).astype(np.uint8, copy=False)
+    del raw_ids, raw_mask, train_active
 
-    mapped_ids = remap(raw_ids, raw_mask)
-    train_ids = torch.from_numpy(mapped_ids[:n_train]).to(device)
-    train_mask = torch.from_numpy(raw_mask[:n_train].astype(np.float32)).to(device)
-    train_tgt = torch.from_numpy(target_vecs[:n_train]).to(device)
+    # Keep large (e.g. 3M) training tensors compact on CPU and stream mini-batches to GPU to stay <6 GB VRAM
+    train_ids_t = torch.from_numpy(mapped_ids[:n_train])
+    train_mask_t = torch.from_numpy(mask_u8[:n_train])
+    train_tgt_t = torch.from_numpy(target_vecs[:n_train])
 
-    val_ids = torch.from_numpy(mapped_ids[n_train:]).to(device)
-    val_mask = torch.from_numpy(raw_mask[n_train:].astype(np.float32)).to(device)
+    val_ids_np = mapped_ids[n_train:].astype(np.int64, copy=False)
+    val_mask_np = mask_u8[n_train:].astype(np.float32, copy=False)
     val_tgt_np = target_vecs[n_train:]
 
+    eff_bs = batch_size if n_train < 100_000 else max(batch_size, 2048)
     model = build_static_mlp_student(actual_vocab, dims=DIMS, hidden=512).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     train_t0 = time.monotonic()
-    for _ep in range(epochs):
+    for ep in range(epochs):
         model.train()
-        perm = torch.randperm(n_train, device=device)
-        for i in range(0, n_train, batch_size):
-            idx = perm[i : i + batch_size]
+        perm = torch.randperm(n_train)
+        ep_loss = 0.0
+        n_steps = 0
+        for i in range(0, n_train, eff_bs):
+            idx = perm[i : i + eff_bs]
+            b_ids = train_ids_t[idx].to(device, dtype=torch.long, non_blocking=True)
+            b_mask = train_mask_t[idx].to(device, dtype=torch.float32, non_blocking=True)
+            b_tgt = train_tgt_t[idx].to(device, non_blocking=True)
             opt.zero_grad(set_to_none=True)
-            pred = model(train_ids[idx], train_mask[idx])
-            cos_loss = (1.0 - (pred * train_tgt[idx]).sum(dim=-1)).mean()
-            mse_loss = F.mse_loss(pred, train_tgt[idx])
+            pred = model(b_ids, b_mask)
+            cos_loss = (1.0 - (pred * b_tgt).sum(dim=-1)).mean()
+            mse_loss = F.mse_loss(pred, b_tgt)
             loss = cos_loss + 0.5 * mse_loss
             loss.backward()
             opt.step()
+            ep_loss += float(loss.detach())
+            n_steps += 1
         sched.step()
+        if n_train >= 100_000 and ((ep + 1) % 5 == 0 or ep == 0 or ep + 1 == epochs):
+            print(f"[job-b-distill] epoch {ep + 1}/{epochs} loss={ep_loss / max(n_steps, 1):.4f} ({time.monotonic() - train_t0:.1f}s)", flush=True)
     train_s = round(time.monotonic() - train_t0, 2)
 
     model.eval()
+    val_preds = []
     with torch.inference_mode():
-        val_pred = model(val_ids, val_mask).cpu().numpy()
+        for i in range(0, n_val, 4096):
+            vb_ids = torch.from_numpy(val_ids_np[i : i + 4096]).to(device)
+            vb_mask = torch.from_numpy(val_mask_np[i : i + 4096]).to(device)
+            val_preds.append(model(vb_ids, vb_mask).cpu().numpy())
+    val_pred = np.concatenate(val_preds, axis=0)
     mean_cos = round(float(np.mean(np.sum(val_pred * val_tgt_np, axis=1))), 4)
     spearman = spearman_pairwise_corr(val_tgt_np, val_pred)
     recall10 = topk_neighbor_recall(val_tgt_np, val_pred, k=10)
@@ -275,8 +314,8 @@ def distill_static_mlp(
     model_cpu = model.cpu().eval()
     fp32_path = out_dir / "eg2_m2v_bsky_256d_fp32.onnx"
     int8_path = out_dir / "eg2_m2v_bsky_256d_int8.onnx"
-    sample_ids = torch.from_numpy(mapped_ids[n_train : n_train + 32])
-    sample_mask = torch.from_numpy(raw_mask[n_train : n_train + 32].astype(np.float32))
+    sample_ids = torch.from_numpy(val_ids_np[:32])
+    sample_mask = torch.from_numpy(val_mask_np[:32])
     with torch.no_grad():
         torch.onnx.export(
             model_cpu,
@@ -303,7 +342,7 @@ def distill_static_mlp(
         so.intra_op_num_threads = threads
         so.inter_op_num_threads = 1
         sess = ort.InferenceSession(str(onnx_file), sess_options=so, providers=["CPUExecutionProvider"])
-        feed32 = {"input_ids": mapped_ids[n_train : n_train + 32], "attention_mask": raw_mask[n_train : n_train + 32].astype(np.float32)}
+        feed32 = {"input_ids": val_ids_np[:32], "attention_mask": val_mask_np[:32]}
         feed1 = {k: v[:1] for k, v in feed32.items()}
         out32 = sess.run(["embedding"], feed32)[0]
         pt32 = val_pred[:32]
@@ -470,67 +509,164 @@ def refresh_serving_from_drive(
     return receipt
 
 
+def _ensure_job_b_deps() -> None:
+    import importlib.metadata as md
+    import subprocess
+    from packaging.version import Version
+
+    pkgs: list[str] = []
+    for p in ("onnx", "onnxruntime", "onnxscript"):
+        try:
+            md.version(p)
+        except md.PackageNotFoundError:
+            pkgs.append(p)
+    try:
+        if Version(md.version("sentence-transformers")) < Version("6.2.0"):
+            pkgs.append("sentence-transformers>=6.2.0")
+    except md.PackageNotFoundError:
+        pkgs.append("sentence-transformers>=6.2.0")
+    if pkgs:
+        rc = subprocess.call(["uv", "pip", "install", "--system", "-q", *pkgs])
+        if rc != 0:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Support headless `colab exec -f job_b_embedder.py --env CBV2_MODE=...` (no sys.argv)
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if not effective_argv and os.environ.get("CBV2_MODE"):
+        mode = os.environ["CBV2_MODE"]
+        out_root = os.environ.get("CBV2_OUT", "/content/catbird_v2/out")
+        if mode == "distill-m2v":
+            effective_argv = [
+                "distill-m2v",
+                "--out-dir", out_root,
+                "--day", os.environ.get("CBV2_JOB_B_DAY", ""),
+                "--limit", os.environ.get("CBV2_JOB_B_LIMIT", "3000000"),
+                "--compact-vocab", os.environ.get("CBV2_JOB_B_VOCAB", "65536"),
+                "--epochs", os.environ.get("CBV2_JOB_B_EPOCHS", "25"),
+                "--batch-size", os.environ.get("CBV2_JOB_B_BS", "256"),
+                "--upload-to-drive",
+            ]
+        elif mode == "refresh-serving":
+            effective_argv = [
+                "refresh-serving",
+                "--out-dir", out_root,
+                "--days", os.environ.get("CBV2_JOB_B_DAYS", "14"),
+                "--max-posts-per-day", os.environ.get("CBV2_JOB_B_MAX_PER_DAY", "0"),
+                "--batch-size", os.environ.get("CBV2_JOB_B_BS", "256"),
+            ]
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_d = sub.add_parser("distill-m2v", help="Embed Drive hot-export posts w/ EG2 and distill CPU-fast static+MLP student")
     p_d.add_argument("--drive-cred", default=os.environ.get("CBV2_DRIVE_CRED", ""))
     p_d.add_argument("--day", default="", help="Specific day=YYYY-MM-DD (default: latest available)")
-    p_d.add_argument("--limit", type=int, default=200000, help="Posts to sample for distillation")
+    p_d.add_argument("--limit", type=int, default=3000000, help="Posts to sample for distillation (default 3,000,000)")
     p_d.add_argument("--compact-vocab", type=int, default=65536)
-    p_d.add_argument("--epochs", type=int, default=20)
-    p_d.add_argument("--batch-size", type=int, default=128)
+    p_d.add_argument("--epochs", type=int, default=25)
+    p_d.add_argument("--batch-size", type=int, default=256)
+    p_d.add_argument("--upload-to-drive", action="store_true")
     p_d.add_argument("--out-dir", type=pathlib.Path, required=True)
 
     p_r = sub.add_parser("refresh-serving", help="Bi-weekly serving-v4 producer vector refresh from Drive hot-export")
     p_r.add_argument("--drive-cred", default=os.environ.get("CBV2_DRIVE_CRED", ""))
     p_r.add_argument("--days", type=int, default=14)
     p_r.add_argument("--max-posts-per-day", type=int, default=0)
-    p_r.add_argument("--batch-size", type=int, default=128)
+    p_r.add_argument("--batch-size", type=int, default=256)
     p_r.add_argument("--out-dir", type=pathlib.Path, required=True)
-    args = ap.parse_args(argv)
+    args = ap.parse_args(effective_argv)
 
-    dc = DIO.HeadlessDriveClient(args.drive_cred)
-    if args.cmd == "distill-m2v":
-        import pyarrow.parquet as pq
+    cred_path = pathlib.Path(args.drive_cred) if args.drive_cred else None
+    try:
+        _ensure_job_b_deps()
+        dc = DIO.HeadlessDriveClient(args.drive_cred)
+        if args.cmd == "distill-m2v":
+            import pyarrow.parquet as pq
+            import tarfile
 
-        all_days = dc.resolve_hot_export_days()
-        day_str, folder_id = next(((d, f) for d, f in all_days if d == args.day), all_days[-1]) if args.day else all_days[-1]
-        children = {c["name"]: c for c in dc.list_children(folder_id)}
-        posts_path = args.out_dir / f"{day_str}_posts.parquet"
-        dc.download_file(children["posts.parquet"]["id"], posts_path)
-        tbl = pq.read_table(posts_path, columns=["text", "is_deleted"])
-        texts = [t.strip() for t, d in zip(tbl["text"].to_pylist(), tbl["is_deleted"].to_pylist()) if not d and t and len(t.strip()) >= 12]
-        texts = texts[: args.limit]
-        model, prompt = load_eg2_teacher("cuda")
-        tok = eg2_tokenizer(model)
-        vecs, emb_stats = embed_texts_eg2(model, prompt, texts, batch_size=args.batch_size)
-        del model
-        gc.collect()
-        rec = distill_static_mlp(
-            texts=texts,
-            teacher_vecs=vecs,
-            tokenizer=tok,
-            out_dir=args.out_dir,
-            compact_vocab=args.compact_vocab,
-            epochs=args.epochs,
-        )
-        rec["teacher_embed"] = emb_stats
-        print(json.dumps(rec, indent=2))
-        return 0
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            all_days = dc.resolve_hot_export_days()
+            day_str, folder_id = next(((d, f) for d, f in all_days if d == args.day), all_days[-1]) if args.day else all_days[-1]
+            children = {c["name"]: c for c in dc.list_children(folder_id)}
+            posts_path = args.out_dir / f"{day_str}_posts.parquet"
+            dl_info = dc.download_file(children["posts.parquet"]["id"], posts_path)
+            print(f"[job-b] downloaded {day_str}/posts.parquet ({dl_info['bytes']:,} B @ {dl_info['mb_per_sec']} MB/s)", flush=True)
 
-    if args.cmd == "refresh-serving":
-        rec = refresh_serving_from_drive(
-            drive_client=dc,
-            out_dir=args.out_dir,
-            days=args.days,
-            max_posts_per_day=args.max_posts_per_day,
-            batch_size=args.batch_size,
-        )
-        print(json.dumps(rec, indent=2))
-        return 0
-    return 2
+            tbl = pq.read_table(posts_path, columns=["text", "is_deleted"])
+            texts = [t.strip() for t, d in zip(tbl["text"].to_pylist(), tbl["is_deleted"].to_pylist()) if not d and t and len(t.strip()) >= 12]
+            del tbl
+            posts_path.unlink(missing_ok=True)
+            gc.collect()
+            if args.limit > 0:
+                texts = texts[: args.limit]
+            print(f"[job-b] embedding {len(texts):,} clean posts from {day_str} w/ EG2 (bs={args.batch_size})...", flush=True)
+
+            model, prompt = load_eg2_teacher("cuda")
+            tok = eg2_tokenizer(model)
+            tok.save_pretrained(args.out_dir / "eg2_tokenizer")
+            vecs, emb_stats = embed_texts_eg2(model, prompt, texts, batch_size=args.batch_size)
+            del model
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            rec = distill_static_mlp(
+                texts=texts,
+                teacher_vecs=vecs,
+                tokenizer=tok,
+                out_dir=args.out_dir,
+                compact_vocab=args.compact_vocab,
+                epochs=args.epochs,
+            )
+            rec["source_day"] = day_str
+            rec["download"] = dl_info
+            rec["teacher_embed"] = emb_stats
+            rec_path = args.out_dir / "distill_m2v_receipt.json"
+            rec_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+
+            bundle_path = args.out_dir / "job_b_embedder_bundle.tar.gz"
+            with tarfile.open(bundle_path, "w:gz") as tf:
+                for rel in ("eg2_m2v_bsky_256d_int8.onnx", "vocab_map.json", "mu_posts.npy", "distill_m2v_receipt.json"):
+                    p = args.out_dir / rel
+                    if p.exists():
+                        tf.add(p, arcname=rel)
+                tok_json = args.out_dir / "eg2_tokenizer/tokenizer.json"
+                if tok_json.exists():
+                    tf.add(tok_json, arcname="tokenizer.json")
+            rec["bundle_mb"] = round(bundle_path.stat().st_size / (1024**2), 2)
+            rec["bundle_sha256"] = DIO.sha256_file(bundle_path)
+
+            if args.upload_to_drive:
+                runs_id = dc.ensure_folder(DIO.DRIVE_IDS["catbird_lake"], "colab-runs")
+                jb_fid = dc.ensure_folder(runs_id, f"job-b-embedder-{time.strftime('%Y%m%d', time.gmtime())}")
+                rec["drive_uploads"] = {
+                    "bundle": dc.upload_file(jb_fid, bundle_path, overwrite=True),
+                    "int8_onnx": dc.upload_file(jb_fid, args.out_dir / "eg2_m2v_bsky_256d_int8.onnx", overwrite=True),
+                    "receipt": dc.upload_file(jb_fid, rec_path, overwrite=True),
+                }
+                rec_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+                dc.upload_file(jb_fid, rec_path, overwrite=True)
+
+            print(json.dumps(rec, indent=2), flush=True)
+            return 0
+
+        if args.cmd == "refresh-serving":
+            rec = refresh_serving_from_drive(
+                drive_client=dc,
+                out_dir=args.out_dir,
+                days=args.days,
+                max_posts_per_day=args.max_posts_per_day,
+                batch_size=args.batch_size,
+            )
+            print(json.dumps(rec, indent=2), flush=True)
+            return 0
+        return 2
+    finally:
+        if cred_path is not None and os.environ.get("CBV2_MODE"):
+            DIO.shred_file(cred_path)
 
 
 if __name__ == "__main__":

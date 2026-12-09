@@ -410,8 +410,27 @@ def label_with_vllm_teacher(
     return receipt
 
 
-def build_student_module(repo: str, revision: str = "main", local_dir: str | None = None):
-    """Compact multilingual encoder + 5-axis health head."""
+def _from_pretrained_no_kernels(cls: Any, src: str, **kw: Any) -> Any:
+    """Load a HF model with `use_kernels=False` (required on transformers >= 5.25 CUDA to avoid
+    auto-patching CUDA-only custom ops like `_activation_cuda::gelu_forward` / `_rotary_cuda::apply_rotary`
+    that crash when moving the model to CPU for `torch.onnx.export`). Falls back cleanly on transformers 4.x."""
+    try:
+        model = cls.from_pretrained(src, use_kernels=False, **kw)
+    except TypeError:
+        model = cls.from_pretrained(src, **kw)
+    if hasattr(model, "_use_kernels"):
+        model._use_kernels = False
+    return model
+
+
+def build_student_module(
+    repo: str,
+    revision: str = "main",
+    local_dir: str | None = None,
+    *,
+    from_config_only: bool = False,
+):
+    """Compact multilingual encoder + 5-axis health head (pure PyTorch ops, no CUDA-only Hub kernels)."""
     import torch
     from torch import nn
     from transformers import AutoConfig, AutoModel
@@ -425,7 +444,14 @@ def build_student_module(repo: str, revision: str = "main", local_dir: str | Non
             cfg = AutoConfig.from_pretrained(src, **kw)
             if hasattr(cfg, "reference_compile"):
                 cfg.reference_compile = False
-            self.encoder = AutoModel.from_pretrained(src, config=cfg, attn_implementation="eager", **kw)
+            if from_config_only:
+                self.encoder = AutoModel.from_config(cfg, attn_implementation="eager")
+                if hasattr(self.encoder, "_use_kernels"):
+                    self.encoder._use_kernels = False
+            else:
+                self.encoder = _from_pretrained_no_kernels(
+                    AutoModel, src, config=cfg, attn_implementation="eager", **kw
+                )
             self.dropout = nn.Dropout(0.1)
             self.health_head = nn.Linear(cfg.hidden_size, len(HEALTH_AXES))
 
@@ -654,12 +680,24 @@ def train_student(
 
     train_s = round(time.monotonic() - train_t0, 2)
     peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2) if device == "cuda" else 0.0
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    export_state = best_state if best_state is not None else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    # Free GPU training model before building a fresh pure-CPU skeleton for ONNX export.
+    # Rebuilding via `from_config_only=True` guarantees zero CUDA-only HF Hub custom ops can
+    # survive into CPU `torch.onnx.export` even on transformers >= 5.25.
+    del model
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    export_model = build_student_module(
+        spec["repo"], spec["revision"], local_dir=local_model_dir, from_config_only=True
+    ).cpu().eval()
+    export_model.load_state_dict(export_state, strict=True)
 
     tokenizer.save_pretrained(out_dir / f"{backbone_key}_tokenizer")
     onnx_info = export_selective_int8_onnx(
-        model,
+        export_model,
         tokenizer,
         [r["text"] for r in val_rows[:32]],
         out_dir,
@@ -667,7 +705,7 @@ def train_student(
         max_length=max_length,
     )
 
-    del model, best_state
+    del export_model, export_state, best_state
     gc.collect()
     if device == "cuda":
         torch.cuda.empty_cache()

@@ -115,6 +115,129 @@ class TestJobAAndJobBMath(unittest.TestCase):
         self.assertEqual(parsed["teacher_engagement_bait"], 0.0)
         self.assertIsNone(JA.parse_5axis_json_scores("not json"))
 
+    def test_from_pretrained_no_kernels_passes_flag_and_falls_back(self) -> None:
+        calls: list[dict] = []
+
+        class ModernAutoModel:
+            @staticmethod
+            def from_pretrained(src, **kw):
+                calls.append({"src": src, "kw": dict(kw)})
+                obj = type("Dummy", (), {"_use_kernels": True})()
+                return obj
+
+        m = JA._from_pretrained_no_kernels(ModernAutoModel, "repo/x", attn_implementation="eager")
+        self.assertFalse(calls[-1]["kw"]["use_kernels"])
+        self.assertEqual(calls[-1]["kw"]["attn_implementation"], "eager")
+        self.assertFalse(m._use_kernels)
+
+        # Older transformers 4.x raises TypeError on unknown kwarg `use_kernels`
+        legacy_calls: list[dict] = []
+
+        class LegacyAutoModel:
+            @staticmethod
+            def from_pretrained(src, attn_implementation="eager"):
+                legacy_calls.append({"src": src, "attn": attn_implementation})
+                return type("LegacyDummy", (), {})()
+
+        m2 = JA._from_pretrained_no_kernels(LegacyAutoModel, "repo/y", attn_implementation="eager")
+        self.assertIsNotNone(m2)
+        self.assertEqual(len(legacy_calls), 1)
+
+    def test_cpu_onnx_export_path_pure_pytorch(self) -> None:
+        """Verify CPU-skeleton reload + ONNX FP32 & per-channel selective-INT8 export (no CUDA kernels)."""
+        import torch
+        from torch import nn
+
+        class TinyEncoder(nn.Module):
+            def __init__(self, vocab: int = 128, dim: int = 32) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(vocab, dim, padding_idx=0)
+                self.proj = nn.Linear(dim, dim)
+                self.health_head = nn.Linear(dim, len(JA.HEALTH_AXES))
+
+            def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+                h = torch.nn.functional.gelu(self.proj(self.emb(input_ids)))
+                mask = attention_mask.unsqueeze(-1).to(h.dtype)
+                pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+                return self.health_head(pooled)
+
+        class TinyTok:
+            def __call__(self, texts, padding=True, truncation=True, max_length=16, return_tensors="pt"):
+                bsz = len(texts)
+                ids = torch.tensor([[1 + (ord(c) % 120) for c in t[:max_length]] + [0] * max(0, max_length - len(t)) for t in texts], dtype=torch.long)
+                mask = (ids > 0).long()
+                return {"input_ids": ids, "attention_mask": mask}
+
+        src_m = TinyEncoder()
+        state = {k: v.detach().cpu().clone() for k, v in src_m.state_dict().items()}
+        export_m = TinyEncoder().cpu().eval()
+        export_m.load_state_dict(state, strict=True)
+
+        # Verify pure CPU forward matches before/after state reload
+        tok = TinyTok()
+        sample_texts = [f"post number {i} hello world!" for i in range(8)]
+        enc = tok(sample_texts, max_length=16)
+        with torch.no_grad():
+            a = src_m.eval()(enc["input_ids"], enc["attention_mask"])
+            b = export_m(enc["input_ids"], enc["attention_mask"])
+        self.assertTrue(torch.allclose(a, b, atol=1e-6))
+
+        # Run full ONNX export + per-channel selective-INT8 parity check whenever onnx/onnxruntime are installed
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            return
+        with tempfile.TemporaryDirectory() as td:
+            res = JA.export_selective_int8_onnx(
+                export_m, tok, sample_texts, pathlib.Path(td), stem="tiny_health", max_length=16
+            )
+            self.assertTrue(pathlib.Path(res["fp32_path"]).exists())
+            self.assertTrue(pathlib.Path(res["int8_path"]).exists())
+            self.assertLess(res["fp32_max_prob_abs_err"], 1e-4)
+            self.assertTrue(res["int8_parity_pass_lt_0_03"])
+
+    def test_job_b_vectorized_distill_static_mlp(self) -> None:
+        """Verify chunked tokenization, vectorized LUT remap, centered mu_posts, and ONNX export."""
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            return
+        rng = np.random.default_rng(7)
+        n = 600
+        texts = [f"bluesky post {i % 37} topic {i % 11} hello world" for i in range(n)]
+        vecs = rng.normal(size=(n, JB.DIMS)).astype(np.float32)
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+
+        class DummyTok:
+            def __call__(self, batch, padding="max_length", truncation=True, max_length=16, return_tensors="np"):
+                ids = np.zeros((len(batch), max_length), dtype=np.int64)
+                mask = np.zeros((len(batch), max_length), dtype=np.int64)
+                for r, t in enumerate(batch):
+                    toks = [1 + (abs(hash(w)) % 400) for w in t.split()[:max_length]]
+                    ids[r, : len(toks)] = toks
+                    mask[r, : len(toks)] = 1
+                return {"input_ids": ids, "attention_mask": mask}
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td)
+            rec = JB.distill_static_mlp(
+                texts=texts,
+                teacher_vecs=vecs,
+                tokenizer=DummyTok(),
+                out_dir=out_dir,
+                compact_vocab=256,
+                max_length=16,
+                epochs=2,
+                batch_size=128,
+                val_frac=0.5,
+            )
+            self.assertTrue((out_dir / "eg2_m2v_bsky_256d_int8.onnx").exists())
+            self.assertTrue((out_dir / "mu_posts.npy").exists())
+            self.assertTrue((out_dir / "vocab_map.json").exists())
+            self.assertGreater(rec["cpu_int8_1t"]["pt_onnx_mean_cos"], 0.99)
+
     def test_job_b_quantize_and_metrics(self) -> None:
         rng = np.random.default_rng(42)
         x = rng.normal(size=(64, 256)).astype(np.float32)

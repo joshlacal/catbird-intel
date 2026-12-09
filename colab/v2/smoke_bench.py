@@ -36,6 +36,8 @@ DRIVE_CRED = pathlib.Path(os.environ.get("CBV2_DRIVE_CRED", str(ROOT / ".drive_a
 TEACHER_KEY = os.environ.get("CBV2_TEACHER", "qwen4-35b-a3b-fp8")  # or "inkling-2-mini" or "skip"
 TEACHER_N = int(os.environ.get("CBV2_TEACHER_N", "512"))
 JOB_B_N = int(os.environ.get("CBV2_JOB_B_N", "10000"))
+JOB_B_BS = int(os.environ.get("CBV2_JOB_B_BS", "256"))
+SKIP_JOB_B = os.environ.get("CBV2_SKIP_JOB_B", "0") == "1"
 
 sys.path.insert(0, str(ROOT))
 import drive_io as DIO  # noqa: E402
@@ -268,32 +270,35 @@ def run() -> int:
                 torch.cuda.empty_cache()
 
         # 5. Job B: 1-shard EmbeddingGemma-2 + static-MLP (`eg2-m2v-bsky-256d`) on Drive hot-export posts
-        try:
-            jb_texts = clean_dec_texts[:JOB_B_N]
-            t_eg0 = time.monotonic()
-            eg_model, eg_prompt = JB.load_eg2_teacher("cuda")
-            eg_load_s = round(time.monotonic() - t_eg0, 2)
-            eg_tok = JB.eg2_tokenizer(eg_model)
-            eg_vecs, eg_stats = JB.embed_texts_eg2(eg_model, eg_prompt, jb_texts, batch_size=128)
-            eg_stats["load_seconds"] = eg_load_s
-            receipt["job_b_eg2_teacher"] = eg_stats
+        if SKIP_JOB_B:
+            receipt["job_b_skipped"] = True
+        else:
+            try:
+                jb_texts = clean_dec_texts[:JOB_B_N]
+                t_eg0 = time.monotonic()
+                eg_model, eg_prompt = JB.load_eg2_teacher("cuda")
+                eg_load_s = round(time.monotonic() - t_eg0, 2)
+                eg_tok = JB.eg2_tokenizer(eg_model)
+                eg_vecs, eg_stats = JB.embed_texts_eg2(eg_model, eg_prompt, jb_texts, batch_size=JOB_B_BS)
+                eg_stats["load_seconds"] = eg_load_s
+                receipt["job_b_eg2_teacher"] = eg_stats
 
-            del eg_model
-            gc.collect()
-            torch.cuda.empty_cache()
+                del eg_model
+                gc.collect()
+                torch.cuda.empty_cache()
 
-            receipt["job_b_student"] = JB.distill_static_mlp(
-                texts=jb_texts,
-                teacher_vecs=eg_vecs,
-                tokenizer=eg_tok,
-                out_dir=work / "job_b",
-                compact_vocab=32768,
-                max_length=96,
-                epochs=20,
-                batch_size=256,
-            )
-        except Exception as exc:
-            receipt["job_b_error"] = {"error": f"{type(exc).__name__}: {DIO.redact(str(exc))}", "traceback": DIO.redact(traceback.format_exc()[-1000:])}
+                receipt["job_b_student"] = JB.distill_static_mlp(
+                    texts=jb_texts,
+                    teacher_vecs=eg_vecs,
+                    tokenizer=eg_tok,
+                    out_dir=work / "job_b",
+                    compact_vocab=32768,
+                    max_length=96,
+                    epochs=20,
+                    batch_size=256,
+                )
+            except Exception as exc:
+                receipt["job_b_error"] = {"error": f"{type(exc).__name__}: {DIO.redact(str(exc))}", "traceback": DIO.redact(traceback.format_exc()[-1000:])}
 
         # 6. Non-interactive Google Drive WRITE verification
         receipt["total_script_seconds"] = round(time.monotonic() - t0, 2)

@@ -7,8 +7,12 @@ Type=oneshot
 User=josh
 Group=josh
 WorkingDirectory=/home/josh/catbird-intel
+Environment=INTEL_COMMUNITY_VERSION=cand5-full-matched
 ExecStart=/home/josh/catbird-intel/ops/refresh-phase2.sh
-ExecStartPost=-/usr/bin/curl -fsS -X POST http://127.0.0.1:3210/xrpc/blue.catbird.intel.refreshCache
+# NOTE: Removed legacy `ExecStartPost=curl -X POST .../xrpc/blue.catbird.intel.refreshCache`.
+# That call failed with 401 AuthRequired (INTEL_REQUIRE_AUTH=1), would then hit 405 MethodNotAllowed,
+# and /xrpc/blue.catbird.intel.refreshCache intentionally returns 403 InternalOperationOnly.
+# catbird-intel-api already polls ClickHouse via setInterval(refreshServingCache, 120_000).
 Nice=15
 CPUQuota=150%
 MemoryMax=1536M

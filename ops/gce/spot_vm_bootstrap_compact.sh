@@ -33,9 +33,9 @@ fi
 mkdir -p "$WORK_DIR"
 
 # 1. Install uv + isolated venv with pyarrow & google-cloud-storage (idempotent)
+export PATH="$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
-  export PATH="$HOME/.local/bin:$PATH"
 fi
 
 # 2. Fetch manifest.tsv and any existing checkpoint SQLite from previous Wave/preemption
@@ -59,7 +59,8 @@ sync_checkpoint() {
 }
 trap sync_checkpoint EXIT
 
-# 3. Run compaction + resumable Drive upload (bounded to 730 GB / 24h rolling window)
+# 3. Run compaction + resumable Drive upload (bounded to 730 GB / 24h rolling window,
+#    syncing crash-consistent SQLite quota/progress checkpoints to GCS every 5 shards)
 uv run --with pyarrow --with google-cloud-storage python3 \
   "$SCRIPT_DIR/compact_and_upload_all_extract.py" \
   --manifest "$WORK_DIR/manifest.tsv" \
@@ -68,6 +69,8 @@ uv run --with pyarrow --with google-cloud-storage python3 \
   --project "$PROJECT" \
   --work-dir "$WORK_DIR" \
   --oauth "$DRIVE_OAUTH_JSON" \
+  --checkpoint-gcs-uri "$STATE_GCS_URI" \
+  --checkpoint-every-shards "${CHECKPOINT_EVERY_SHARDS:-5}" \
   --compression-level 6 \
   --download-workers 16 \
   "$@"

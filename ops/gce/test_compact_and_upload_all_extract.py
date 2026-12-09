@@ -272,6 +272,43 @@ class CompactAndUploadTests(unittest.TestCase):
         finally:
             journal.close()
 
+    def test_periodic_sqlite_checkpoint_snapshot_survives_preemption(self) -> None:
+        src_root, manifest = self._build_fixture()
+        sources = parse_manifest_tsv(manifest)
+        plans = build_shard_plan(sources, target_shard_bytes=1)  # 5 shards
+
+        fake_drive = FakeDriveUploader(self.tmp / "drive_ck")
+        journal = MigrationJournal(self.tmp / "work_ck/state.sqlite")
+        snapshots: list[tuple[int, int]] = []
+
+        def on_ck(snap_path: Path) -> None:
+            # Verify each periodic snapshot is an independent readable SQLite DB
+            ck_j = MigrationJournal(snap_path)
+            try:
+                completed = len(ck_j.completed_shards())
+                rolling, _ = ck_j.rolling_24h_bytes()
+                snapshots.append((completed, rolling))
+            finally:
+                ck_j.close()
+
+        try:
+            res = run_migration(
+                plans=plans,
+                fetcher=LocalSourceFetcher(src_root),
+                uploader=fake_drive,
+                journal=journal,
+                work_dir=self.tmp / "work_ck",
+                daily_byte_cap=100_000_000,
+                checkpoint_every_shards=2,
+                on_checkpoint=on_ck,
+            )
+            self.assertEqual(res["status"], "complete")
+            # Fired at shard 2, shard 4, and final flush at shard 5
+            self.assertEqual([c for c, _ in snapshots], [2, 4, 5])
+            self.assertTrue(all(b > 0 for _, b in snapshots))
+        finally:
+            journal.close()
+
 
 if __name__ == "__main__":
     unittest.main()

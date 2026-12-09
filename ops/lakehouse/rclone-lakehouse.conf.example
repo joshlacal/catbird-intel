@@ -2,13 +2,15 @@
 # into a single read-only S3 endpoint for ClickHouse (`brew install rclone` on Mac).
 #
 # Usage:
-#   rclone serve s3 catbird-unified: \
+#   rclone serve s3 catbird-hot-union: \
 #     --addr 127.0.0.1:8787 \
 #     --read-only \
 #     --auth-key anon,anon \
 #     --dir-cache-time 15m \
 #     --vfs-cache-mode off \
 #     --tpslimit 4
+#   (To also serve compacted all-extract-20261024 on a second port or unified root,
+#    serve `catbird-all-extract:` or combine via a top-level `combine` remote.)
 #
 # Note: --vfs-cache-mode off + S3 Range requests guarantees 0 GiB local disk materialization!
 

@@ -663,6 +663,18 @@ class MigrationJournal:
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         self.conn.close()
 
+    def snapshot_to(self, dest_path: Path) -> None:
+        """Create a crash-consistent standalone SQLite copy safe to upload to GCS mid-run."""
+        tmp = dest_path.with_name(dest_path.name + ".tmp")
+        if tmp.exists():
+            tmp.unlink()
+        dst_conn = sqlite3.connect(str(tmp))
+        try:
+            self.conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+        os.replace(tmp, dest_path)
+
     def completed_shards(self) -> dict[str, dict]:
         cur = self.conn.execute(
             "SELECT shard_id, receipt_json FROM shards WHERE status = 'verified'"
@@ -750,6 +762,8 @@ def run_migration(
     compression_level: int = 6,
     download_workers: int = 16,
     max_shards_this_run: int = 0,
+    checkpoint_every_shards: int = 5,
+    on_checkpoint: Callable[[Path], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> dict:
     """Execute resumable shard compaction + Drive upload + final completeness receipt."""
@@ -768,8 +782,24 @@ def run_migration(
     done_map = journal.completed_shards()
     processed_this_run = 0
     bytes_uploaded_this_run = 0
+    last_checkpoint_count = 0
 
-    for plan in plans:
+    def maybe_checkpoint(*, force: bool = False) -> None:
+        nonlocal last_checkpoint_count
+        if on_checkpoint is None:
+            return
+        if not force and (
+            checkpoint_every_shards <= 0
+            or processed_this_run - last_checkpoint_count < checkpoint_every_shards
+        ):
+            return
+        snap_path = work_dir / "migration_state.snapshot.sqlite"
+        journal.snapshot_to(snap_path)
+        on_checkpoint(snap_path)
+        last_checkpoint_count = processed_this_run
+
+    try:
+      for plan in plans:
         if stop.is_set():
             break
         if plan.shard_id in done_map:
@@ -843,6 +873,19 @@ def run_migration(
         shutil.rmtree(shard_stage)
         processed_this_run += 1
         bytes_uploaded_this_run += uploaded_bytes
+        print(
+            f"[shard {len(done_map)}/{len(plans)}] verified {plan.filename} "
+            f"({stats['output_rows']:,} rows, {stats['output_bytes'] / (1024**2):.1f} MiB, "
+            f"drive_id={drive_file_id})",
+            flush=True,
+        )
+        maybe_checkpoint(force=False)
+    except QuotaPaused:
+        maybe_checkpoint(force=True)
+        raise
+    finally:
+        if processed_this_run > last_checkpoint_count:
+            maybe_checkpoint(force=True)
 
     all_done = len(done_map) == len(plans)
     summary: dict = {
@@ -965,6 +1008,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compression-level", type=int, default=6)
     ap.add_argument("--download-workers", type=int, default=16)
     ap.add_argument("--max-shards", type=int, default=0, help="Optional cap on shards processed in this run")
+    ap.add_argument(
+        "--checkpoint-gcs-uri",
+        default="",
+        help="Optional gs://bucket/object URI for periodic SQLite checkpoint backups (survives Spot SIGKILL)",
+    )
+    ap.add_argument(
+        "--checkpoint-every-shards",
+        type=int,
+        default=5,
+        help="Sync SQLite quota/progress snapshot to --checkpoint-gcs-uri every N verified shards (default 5)",
+    )
     ap.add_argument("--plan-only", action="store_true", help="Parse manifest, emit plan summary, exit 0 (no cloud I/O)")
     ap.add_argument("--write-plan", type=Path, help="Optional path to write full shard plan JSON")
     args = ap.parse_args(argv)
@@ -1010,6 +1064,18 @@ def main(argv: list[str] | None = None) -> int:
     fetcher = GCSSourceFetcher(args.bucket, project=args.project)
     uploader = GoogleDriveResumableUploader(args.oauth)
 
+    on_checkpoint: Callable[[Path], None] | None = None
+    if args.checkpoint_gcs_uri:
+        if not args.checkpoint_gcs_uri.startswith("gs://"):
+            sys.exit(f"Invalid --checkpoint-gcs-uri: {args.checkpoint_gcs_uri}")
+        ck_bucket, ck_object = args.checkpoint_gcs_uri[5:].split("/", 1)
+        ck_blob = fetcher.client.bucket(ck_bucket).blob(ck_object)
+
+        def _upload_checkpoint(snap_path: Path) -> None:
+            ck_blob.upload_from_filename(str(snap_path), timeout=120)
+
+        on_checkpoint = _upload_checkpoint
+
     try:
         result = run_migration(
             plans=plans,
@@ -1023,6 +1089,8 @@ def main(argv: list[str] | None = None) -> int:
             compression_level=args.compression_level,
             download_workers=args.download_workers,
             max_shards_this_run=args.max_shards,
+            checkpoint_every_shards=args.checkpoint_every_shards,
+            on_checkpoint=on_checkpoint,
             stop_event=stop_event,
         )
         print(json.dumps(result, indent=2))

@@ -597,6 +597,73 @@ describe("ClusterTrendsEngine: intra-merge, cross-cluster dedup, sparse scene ro
     expect(uris).toContain(appleEntityPost3);
   });
 
+  test("same-community anchor + link sharing identical dedup_key keep distinct trendIds and merge into multi", async () => {
+    const sharedDedupKey = "url:youtube.com/watch?v=sharedvid11";
+    const anchorPost = uri(AUTHOR_A, "3shared_anc");
+    const linkPost = uri(AUTHOR_B, "3shared_lnk");
+    const multiEngine = new ClusterTrendsEngine({
+      version: "cand5-full-matched",
+      refreshedAt: "2026-12-09T15:00:00.000Z",
+      communityTrends: [
+        makeCandidate({
+          community: 178,
+          trend_id: "c178_anchor_111111111111",
+          dedup_key: sharedDedupKey,
+          channel: "anchor",
+          signal_key: anchorPost,
+          display_label: "Shared trailer anchor",
+          rank_score: 9.0,
+          reposts_6h: 5,
+          quote_authors_6h: 2,
+          likes_6h: 12,
+          anchor_uri: anchorPost,
+          anchor_author_did: AUTHOR_A,
+          post_uris: [anchorPost],
+          author_dids: [AUTHOR_A],
+        }),
+        makeCandidate({
+          community: 178,
+          rank: 2,
+          trend_id: "c178_link_222222222222",
+          dedup_key: sharedDedupKey,
+          channel: "link",
+          signal_key: "youtube.com/watch?v=sharedvid11",
+          display_label: "youtube.com/watch?v=sharedvid11",
+          rank_score: 7.0,
+          post_uris: [linkPost],
+          author_dids: [AUTHOR_B],
+        }),
+      ],
+      sceneTrends: [],
+      trendPosts: [],
+    });
+    const res = multiEngine.getClusterTrends({
+      communityIds: [178],
+      scope: "community",
+      unauthenticated: false,
+      isEligibleOwner: () => true,
+    });
+    expect(res.trends).toHaveLength(1);
+    expect(res.trends[0]!.channel).toBe("multi");
+    expect(res.trends[0]!.trendId).toBe("c178_anchor_111111111111");
+    expect(res.trends[0]!.samplePosts.map((p) => p.post)).toEqual([anchorPost, linkPost]);
+    // Both underlying channel-scoped trendIds remain independently addressable without clobbering
+    expect(
+      multiEngine.getClusterTrendFeed({
+        trendId: "c178_anchor_111111111111",
+        unauthenticated: false,
+        isEligibleOwner: () => true,
+      })?.feed,
+    ).toEqual([{ post: anchorPost }]);
+    expect(
+      multiEngine.getClusterTrendFeed({
+        trendId: "c178_link_222222222222",
+        unauthenticated: false,
+        isEligibleOwner: () => true,
+      })?.feed,
+    ).toEqual([{ post: linkPost }]);
+  });
+
   test("sparse cluster c497 (iOS/Swift) rolls up to scene_slug='software-systems-design' in auto scope", async () => {
     const res = await get("/xrpc/blue.catbird.intel.getClusterTrends?communityId=497");
     expect(res.status).toBe(200);

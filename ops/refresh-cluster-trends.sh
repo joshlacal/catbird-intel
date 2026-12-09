@@ -68,7 +68,7 @@ ch() { "${CH[@]}" "$@"; }
 
 summary() {
   ch -q "SYSTEM FLUSH LOGS" >/dev/null 2>&1 || true
-  ch -q "
+  ch --param_run_id="$RUN_ID" <<'SQL' 2>/dev/null || true
     SELECT
       toString(event_time) AS at,
       if(type = 'QueryFinish', 'ok', 'FAILED') AS result,
@@ -77,18 +77,20 @@ summary() {
       written_rows,
       substring(replaceRegexpAll(query, '\\s+', ' '), 1, 75) AS statement
     FROM system.query_log
-    WHERE log_comment = '$RUN_ID' AND type != 'QueryStart' AND query_kind IN ('Insert', 'Create')
+    WHERE log_comment = {run_id:String} AND type != 'QueryStart' AND query_kind IN ('Insert', 'Create')
       AND event_date >= yesterday()
     ORDER BY event_time_microseconds
-    FORMAT TSV" 2>/dev/null || true
+    FORMAT TSV
+SQL
 }
 trap 'echo "cluster-trends $RUN_ID FAILED; serving tables untouched" >&2; summary >&2' ERR
 
-S17_FILTER=""
-if [[ "$ONLY_S17" == "1" ]]; then
-  S17_FILTER="AND m.is_s17_clean = 1"
+if [[ "$ONLY_S17" != "0" && "$ONLY_S17" != "1" ]]; then
+  echo "TRENDS_ONLY_S17_CLEAN must be 0 or 1" >&2
+  exit 1
 fi
 
+# Double-escaped \\b so ClickHouse --param_* parses literal \b (0x5C 0x62), not ASCII backspace (0x08).
 POL_REGEX='\\b(trump|biden|kamala|harris|vance|walz|desantis|obama|pelosi|schumer|mcconnell|aoc|bernie|sanders|maga|democrat|democrats|republican|republicans|gop|dnc|rnc|liberal|liberals|conservative|conservatives|leftist|right-wing|far-right|fascist|fascism|authoritarian|antifa|woke|dei|scotus|supreme court|congress|senate|filibuster|impeach|ballot|midterms|electoral|polling|pollster|gerrymander|white house|doj|ice raids|deportation|tariffs|zionist|intifada|netanyahu|hamas|idf|gaza|kremlin|putin|zelensky|nato|starmer|tories|labour|badenoch|reform uk)\\b'
 HEAT_REGEX='\\b(idiot|idiots|moron|morons|scumbag|disgusting|pathetic|coward|cowards|evil|vile|despicable|trash|clown|clowns|liar|liars|corrupt|grifter|grifters|traitor|traitors|braindead|delusional|unhinged|deranged|hypocrite|bootlicker|shill|hack|nazis|bigot|embarrassing|shameful|ridiculous|absurd|laughable|dishonest|bad faith|gaslighting|propaganda|disgrace|outrageous|incompetent|malpractice|complicit|cowardice|ratioed|cope harder|utterly clueless|worst take)\\b'
 
@@ -102,7 +104,13 @@ for t in "${TABLES[@]}"; do
   ch -q "CREATE TABLE catbird.${t}__stage AS catbird.${t}"
 done
 
-ch --multiquery <<SQL
+# Single-quoted heredoc (<<'SQL') preserves every SQL regex escape (\\b, \\S+, \\.) verbatim.
+# Runtime values are bound strictly via ClickHouse query parameters (--param_*).
+ch --multiquery \
+  --param_version="$VERSION" \
+  --param_only_s17="$ONLY_S17" \
+  --param_pol_regex="$POL_REGEX" \
+  --param_heat_regex="$HEAT_REGEX" <<'SQL'
 -- 0a. Materialize eligible KnownFor membership ONCE so multi-channel queries never build
 --     duplicate right-side hash-join tables in ClickHouse RAM.
 CREATE TABLE catbird.cluster_trends__kf
@@ -131,12 +139,12 @@ SELECT
   m.is_political
 FROM catbird.known_for k FINAL
 INNER JOIN catbird.community_meta m FINAL ON k.community = m.community
-WHERE k.version = '$VERSION'
+WHERE k.version = {version:String}
   AND k.rank < 3
   AND k.hide_from_recs = false
   AND m.is_junk = 0
   AND m.is_adult = 0
-  $S17_FILTER
+  AND ({only_s17:UInt8} = 0 OR m.is_s17_clean = 1)
   AND k.did NOT IN (SELECT did FROM catbird.v_inactive_accounts)
   AND k.did NOT IN (SELECT did FROM catbird.v_hidden_from_algorithms);
 
@@ -239,23 +247,50 @@ WITH
     GROUP BY community, anchor_uri
     HAVING quote_authors_6h >= 2 OR reply_authors_6h >= 4
   ),
+  -- Merge engagement anchors and quote/reply anchors via UNION ALL + GROUP BY rather than
+  -- FULL OUTER JOIN so default ClickHouse join_use_nulls=0 never coerces unmatched quote-only
+  -- rows to community=0 (Swifties) / anchor_uri=''.
   cands AS (
     SELECT
-      coalesce(e.community, q.community) AS community,
-      coalesce(e.anchor_uri, q.anchor_uri) AS anchor_uri,
-      extract(coalesce(e.anchor_uri, q.anchor_uri), '^at://([^/]+)/') AS subject_did,
-      extract(coalesce(e.anchor_uri, q.anchor_uri), '/([^/]+)$') AS subject_rkey,
-      coalesce(e.engagers_6h, toUInt32(0)) AS engagers_6h,
-      coalesce(e.likes_6h, toUInt32(0)) AS likes_6h,
-      coalesce(e.reposts_6h, toUInt32(0)) AS reposts_6h,
-      coalesce(q.quote_authors_6h, toUInt32(0)) AS quote_authors_6h,
-      coalesce(q.reply_authors_6h, toUInt32(0)) AS reply_authors_6h,
-      coalesce(q.qr_uris, []) AS qr_uris,
-      coalesce(q.qr_dids, []) AS qr_dids
-    FROM eng_6h e
-    FULL OUTER JOIN qr_6h q ON e.community = q.community AND e.anchor_uri = q.anchor_uri
+      community,
+      anchor_uri,
+      extract(anchor_uri, '^at://([^/]+)/') AS subject_did,
+      extract(anchor_uri, '/([^/]+)$') AS subject_rkey,
+      max(engagers_6h) AS engagers_6h,
+      max(likes_6h) AS likes_6h,
+      max(reposts_6h) AS reposts_6h,
+      max(quote_authors_6h) AS quote_authors_6h,
+      max(reply_authors_6h) AS reply_authors_6h,
+      arraySlice(arrayDistinct(arrayFlatten(groupArray(qr_uris))), 1, 35) AS qr_uris,
+      arraySlice(arrayDistinct(arrayFlatten(groupArray(qr_dids))), 1, 35) AS qr_dids
+    FROM (
+      SELECT
+        community,
+        anchor_uri,
+        engagers_6h,
+        likes_6h,
+        reposts_6h,
+        toUInt32(0) AS quote_authors_6h,
+        toUInt32(0) AS reply_authors_6h,
+        CAST([], 'Array(String)') AS qr_uris,
+        CAST([], 'Array(String)') AS qr_dids
+      FROM eng_6h
+      UNION ALL
+      SELECT
+        community,
+        anchor_uri,
+        toUInt32(0) AS engagers_6h,
+        toUInt32(0) AS likes_6h,
+        toUInt32(0) AS reposts_6h,
+        quote_authors_6h,
+        reply_authors_6h,
+        qr_uris,
+        qr_dids
+      FROM qr_6h
+    )
+    GROUP BY community, anchor_uri
     -- Suppress pure reply-only mutual banter ("Good morning friends!" with 0 quotes and <=1 repost).
-    WHERE (coalesce(e.reposts_6h, 0) >= 3 OR coalesce(q.quote_authors_6h, 0) >= 2)
+    HAVING (reposts_6h >= 3 OR quote_authors_6h >= 2)
   ),
   pc AS (
     SELECT uri, sum(replies) AS global_replies, sum(quotes) AS global_quotes
@@ -313,8 +348,8 @@ SELECT
   coalesce(pc.global_quotes, toUInt64(0)) AS global_quotes,
   toFloat32((c.quote_authors_6h + c.reply_authors_6h) / greatest(c.likes_6h + c.reposts_6h, 1)) AS dunk_ratio,
   toFloat32((coalesce(pc.global_replies, 0) + coalesce(pc.global_quotes, 0) * 1.5) / greatest(c.likes_6h + c.reposts_6h * 2, 1)) AS global_dunk_ratio,
-  toFloat32(greatest(ap.pol, if(match(lowerUTF8(ap.text), '$POL_REGEX'), 0.85, 0.0))) AS political_share,
-  toFloat32(greatest(ap.heat, if(match(lowerUTF8(ap.text), '$HEAT_REGEX'), 0.75, 0.0))) AS heat_mean,
+  toFloat32(greatest(ap.pol, if(match(lowerUTF8(ap.text), {pol_regex:String}), 0.85, 0.0))) AS political_share,
+  toFloat32(greatest(ap.heat, if(match(lowerUTF8(ap.text), {heat_regex:String}), 0.75, 0.0))) AS heat_mean,
   c.anchor_uri,
   c.subject_did AS anchor_author_did,
   arrayConcat([c.anchor_uri], c.qr_uris) AS post_uris,
@@ -369,8 +404,8 @@ SELECT
   toFloat32((authors_6h + 0.5) / (expected_authors_6h + 0.5)) AS lift,
   toUInt32(0), toUInt32(0), toUInt32(0), toUInt32(0), toUInt32(0),
   toUInt64(0), toUInt64(0), toFloat32(0.0), toFloat32(0.0),
-  toFloat32(avgIf(greatest(pol, if(match(lowerUTF8(text), '$POL_REGEX'), 0.85, 0.0)), ts >= now() - INTERVAL 6 HOUR)) AS political_share,
-  toFloat32(avgIf(greatest(heat, if(match(lowerUTF8(text), '$HEAT_REGEX'), 0.75, 0.0)), ts >= now() - INTERVAL 6 HOUR)) AS heat_mean,
+  toFloat32(avgIf(greatest(pol, if(match(lowerUTF8(text), {pol_regex:String}), 0.85, 0.0)), ts >= now() - INTERVAL 6 HOUR)) AS political_share,
+  toFloat32(avgIf(greatest(heat, if(match(lowerUTF8(text), {heat_regex:String}), 0.75, 0.0)), ts >= now() - INTERVAL 6 HOUR)) AS heat_mean,
   '' AS anchor_uri,
   '' AS anchor_author_did,
   arraySlice(groupUniqArrayIf(post_uri, ts >= now() - INTERVAL 6 HOUR), 1, 40) AS post_uris,
@@ -393,8 +428,8 @@ WITH
       lower(replaceRegexpOne(trim(raw_tag), '^#', '')) AS tag,
       toUInt32(uniqExact(p.did)) AS authors_6h,
       toUInt32(count()) AS posts_6h,
-      toFloat32(avg(greatest(p.politicalness, if(match(lowerUTF8(p.text), '$POL_REGEX'), 0.85, 0.0)))) AS political_share,
-      toFloat32(avg(greatest(p.heat, if(match(lowerUTF8(p.text), '$HEAT_REGEX'), 0.75, 0.0)))) AS heat_mean,
+      toFloat32(avg(greatest(p.politicalness, if(match(lowerUTF8(p.text), {pol_regex:String}), 0.85, 0.0)))) AS political_share,
+      toFloat32(avg(greatest(p.heat, if(match(lowerUTF8(p.text), {heat_regex:String}), 0.75, 0.0)))) AS heat_mean,
       arraySlice(groupUniqArray(concat('at://', p.did, '/app.bsky.feed.post/', p.rkey)), 1, 40) AS post_uris,
       arraySlice(groupUniqArray(p.did), 1, 40) AS author_dids
     FROM catbird.posts p
@@ -474,8 +509,8 @@ SELECT
   topK(1)(trim(tok))[1] AS display_tok,
   toUInt32(uniqExact(p.did)) AS authors_6h,
   toUInt32(count()) AS posts_6h,
-  toFloat32(avg(greatest(p.politicalness, if(match(lowerUTF8(p.text), '$POL_REGEX'), 0.85, 0.0)))) AS political_share,
-  toFloat32(avg(greatest(p.heat, if(match(lowerUTF8(p.text), '$HEAT_REGEX'), 0.75, 0.0)))) AS heat_mean,
+  toFloat32(avg(greatest(p.politicalness, if(match(lowerUTF8(p.text), {pol_regex:String}), 0.85, 0.0)))) AS political_share,
+  toFloat32(avg(greatest(p.heat, if(match(lowerUTF8(p.text), {heat_regex:String}), 0.75, 0.0)))) AS heat_mean,
   arraySlice(groupUniqArray(concat('at://', p.did, '/app.bsky.feed.post/', p.rkey)), 1, 40) AS post_uris,
   arraySlice(groupUniqArray(p.did), 1, 40) AS author_dids
 FROM catbird.posts p
@@ -586,7 +621,10 @@ WITH
         * (0.5 + 0.5 * (r.authors_6h / greatest(sp.fleet_authors_6h, 1)))
         / (1.0 + greatest(r.dunk_ratio - 0.5, 0.0) * 2.0)
       ) AS rank_score,
-      lower(hex(MD5(concat('$VERSION', ':', toString(r.community), ':', r.dedup_key)))) AS trend_hash,
+      -- Include channel in trend_hash so anchor + link bursts sharing (community, dedup_key='url:...')
+      -- never collide on (version, trend_id, rank) in cluster_trend_posts or clobber byTrendId;
+      -- ClusterTrendsEngine.mergeIntraClusterTrends fuses them cleanly at serve time.
+      lower(hex(MD5(concat({version:String}, ':', toString(r.community), ':', r.channel, ':', r.dedup_key)))) AS trend_hash,
       lower(hex(MD5(concat(r.dedup_key, ':', arrayStringConcat(arraySlice(arraySort(r.post_uris), 1, 10), ','))))) AS fp
     FROM catbird.cluster_trends__raw r
     INNER JOIN catbird.community_meta m FINAL ON r.community = m.community
@@ -599,7 +637,7 @@ WITH
     FROM scored
   )
 SELECT
-  '$VERSION' AS version,
+  {version:String} AS version,
   community,
   scene_slug,
   macro_category,
@@ -684,13 +722,13 @@ WITH
   ranked AS (
     SELECT
       *,
-      lower(hex(MD5(concat('$VERSION', ':scene:', scene_slug, ':', dedup_key)))) AS trend_hash,
+      lower(hex(MD5(concat({version:String}, ':scene:', scene_slug, ':', dedup_key)))) AS trend_hash,
       lower(hex(MD5(concat(dedup_key, ':', arrayStringConcat(arraySlice(arraySort(post_uris), 1, 10), ','))))) AS fp,
       row_number() OVER (PARTITION BY scene_slug ORDER BY rank_score DESC, authors_6h DESC, dedup_key ASC) AS rnk
     FROM scene_agg
   )
 SELECT
-  '$VERSION' AS version,
+  {version:String} AS version,
   scene_slug,
   macro_category,
   toUInt16(rnk) AS rank,

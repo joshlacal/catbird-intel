@@ -1,0 +1,34 @@
+# Alternative rclone config unifying BOTH Drive hot-export folders + compacted all-extract-20261024
+# into a single read-only S3 endpoint for ClickHouse (`brew install rclone` on Mac).
+#
+# Usage:
+#   rclone serve s3 catbird-unified: \
+#     --addr 127.0.0.1:8787 \
+#     --read-only \
+#     --auth-key anon,anon \
+#     --dir-cache-time 15m \
+#     --vfs-cache-mode off \
+#     --tpslimit 4
+#
+# Note: --vfs-cache-mode off + S3 Range requests guarantees 0 GiB local disk materialization!
+
+[gdrive-full]
+type = drive
+scope = drive.readonly
+# Run `rclone config` once interactively to populate token (never commit tokens!)
+
+[catbird-hot-old]
+type = alias
+remote = gdrive-full:CatbirdCommunity/catbird-lake/hot-export
+
+[catbird-hot-new]
+type = alias
+remote = gdrive-full:catbird-intel-hot-export
+
+[catbird-hot-union]
+type = union
+upstreams = catbird-hot-old:ro catbird-hot-new:ro
+
+[catbird-all-extract]
+type = alias
+remote = gdrive-full:catbird-all-extract-20261024

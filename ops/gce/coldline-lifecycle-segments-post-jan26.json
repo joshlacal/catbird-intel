@@ -1,0 +1,18 @@
+{
+  "rule": [
+    {
+      "action": {
+        "type": "Delete"
+      },
+      "condition": {
+        "age": 92,
+        "matchesStorageClass": [
+          "COLDLINE"
+        ],
+        "matchesPrefix": [
+          "sources/gce-selfhost-001/buffer-admission-20261020/segments/"
+        ]
+      }
+    }
+  ]
+}

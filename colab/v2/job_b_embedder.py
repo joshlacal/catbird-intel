@@ -35,7 +35,11 @@ from typing import Any
 
 import numpy as np
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = (
+    pathlib.Path(__file__).resolve().parent
+    if "__file__" in globals()
+    else pathlib.Path(os.environ.get("CBV2_ROOT", "/content/catbird_v2"))
+)
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import drive_io as DIO  # noqa: E402
@@ -531,14 +535,16 @@ def _ensure_job_b_deps() -> None:
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
 
-def main(argv: list[str] | None = None) -> int:
-    # Support headless `colab exec -f job_b_embedder.py --env CBV2_MODE=...` (no sys.argv)
-    effective_argv = sys.argv[1:] if argv is None else argv
-    if not effective_argv and os.environ.get("CBV2_MODE"):
-        mode = os.environ["CBV2_MODE"]
+def _resolve_argv(argv: list[str] | None) -> list[str]:
+    """Resolve CLI args, prioritizing CBV2_MODE when invoked via IPython `colab exec -f`
+    (where sys.argv is `['.../colab_kernel_launcher.py', '-f', '/root/.../kernel.json']`)."""
+    if argv is not None:
+        return argv
+    mode = os.environ.get("CBV2_MODE", "").strip()
+    if mode:
         out_root = os.environ.get("CBV2_OUT", "/content/catbird_v2/out")
         if mode == "distill-m2v":
-            effective_argv = [
+            return [
                 "distill-m2v",
                 "--out-dir", out_root,
                 "--day", os.environ.get("CBV2_JOB_B_DAY", ""),
@@ -548,14 +554,19 @@ def main(argv: list[str] | None = None) -> int:
                 "--batch-size", os.environ.get("CBV2_JOB_B_BS", "256"),
                 "--upload-to-drive",
             ]
-        elif mode == "refresh-serving":
-            effective_argv = [
+        if mode == "refresh-serving":
+            return [
                 "refresh-serving",
                 "--out-dir", out_root,
                 "--days", os.environ.get("CBV2_JOB_B_DAYS", "14"),
                 "--max-posts-per-day", os.environ.get("CBV2_JOB_B_MAX_PER_DAY", "0"),
                 "--batch-size", os.environ.get("CBV2_JOB_B_BS", "256"),
             ]
+    return sys.argv[1:]
+
+
+def main(argv: list[str] | None = None) -> int:
+    effective_argv = _resolve_argv(argv)
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

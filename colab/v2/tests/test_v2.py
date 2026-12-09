@@ -197,6 +197,38 @@ class TestJobAAndJobBMath(unittest.TestCase):
             self.assertLess(res["fp32_max_prob_abs_err"], 1e-4)
             self.assertTrue(res["int8_parity_pass_lt_0_03"])
 
+    def test_ipython_colab_exec_argv_and_no_dunder_file(self) -> None:
+        """Simulate IPython `colab exec -f` where __file__ is undefined and sys.argv has kernel flags."""
+        import os
+        from unittest import mock
+
+        # 1. Verify _resolve_argv ignores IPython kernel launcher sys.argv when CBV2_MODE is set
+        kernel_argv = ["/usr/local/lib/python3.13/dist-packages/colab_kernel_launcher.py", "-f", "/root/.local/share/jupyter/runtime/kernel-1234.json"]
+        env = {
+            "CBV2_MODE": "distill-m2v",
+            "CBV2_OUT": "/content/catbird_v2/out",
+            "CBV2_JOB_B_DAY": "2026-12-08",
+            "CBV2_JOB_B_LIMIT": "3000000",
+            "CBV2_JOB_B_VOCAB": "65536",
+            "CBV2_JOB_B_EPOCHS": "25",
+            "CBV2_JOB_B_BS": "256",
+        }
+        with mock.patch.object(sys, "argv", kernel_argv), mock.patch.dict(os.environ, env, clear=False):
+            resolved = JB._resolve_argv(None)
+        self.assertEqual(resolved[0], "distill-m2v")
+        self.assertIn("--upload-to-drive", resolved)
+        self.assertIn("3000000", resolved)
+        self.assertNotIn("-f", resolved)
+
+        # 2. Verify both job_a_health.py and job_b_embedder.py execute their top-level imports without __file__
+        for fname in ("job_a_health.py", "job_b_embedder.py"):
+            src = (V2_DIR / fname).read_text(encoding="utf-8")
+            ns: dict = {"__name__": "__not_main__"}  # intentionally NO __file__ key!
+            with mock.patch.dict(os.environ, {"CBV2_ROOT": str(V2_DIR)}, clear=False):
+                exec(compile(src, f"<ipython-{fname}>", "exec"), ns)
+            self.assertEqual(ns["HERE"], V2_DIR)
+            self.assertIn("DIO", ns)
+
     def test_job_b_vectorized_distill_static_mlp(self) -> None:
         """Verify chunked tokenization, vectorized LUT remap, centered mu_posts, and ONNX export."""
         try:

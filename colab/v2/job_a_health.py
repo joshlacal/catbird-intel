@@ -48,7 +48,11 @@ import sys
 import time
 from typing import Any
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = (
+    pathlib.Path(__file__).resolve().parent
+    if "__file__" in globals()
+    else pathlib.Path(os.environ.get("CBV2_ROOT", "/content/catbird_v2"))
+)
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import drive_io as DIO  # noqa: E402

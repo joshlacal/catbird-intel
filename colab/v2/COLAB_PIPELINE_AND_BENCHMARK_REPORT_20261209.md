@@ -17,7 +17,7 @@ Catbird has **7,499.99 Google Colab Compute Units** available (`0` active assign
   - Distilled an **`8.29 MB` INT8 ONNX** embedder (`33.13 MB` FP32) in **`2.59s`** on L4: held-out `val_pairwise_spearman_r = 0.6073` (on only 8,500 train rows!), `pt_onnx_mean_cos = 0.999804`, running **`27,566 posts/s` on 1 Colab Xeon core** (`0.036 ms/post`) and **`45,264 posts/s` on 4 cores** (`0.022 ms/post`) — and `112,975–162,521 posts/s` on Apple Silicon!
 - **Real `transformers 5.27.0` Colab bug caught & fixed in Job A ONNX export**:
   - On Colab (`transformers==5.27.0`, CUDA 13), HF Transformers >=5.25 flipped `use_kernels` to **default `True`** (PR `#47773`), silently attaching CUDA-only Hub custom ops (`_activation_cuda_96f42ba::gelu_forward` on `me5-small`; `_rotary_cuda_1f615e8::apply_rotary` on `mmbert-small`) that crashed when moving to `.cpu()` for `torch.onnx.export`.
-  - **Fixed cleanly in `colab/v2/job_a_health.py`** with double protection: (1) explicit `use_kernels=False` on `AutoModel.from_pretrained(...)` (with `transformers 4.x` fallback), AND (2) rebuilding a pure-PyTorch CPU skeleton via `AutoModel.from_config(cfg, attn_implementation="eager")` + `load_state_dict(best_state)` before `torch.onnx.export`! Covered by new unit tests (`12/12` `colab/v2/tests` + `80/80` legacy `colab/tests` PASS).
+  - **Fixed cleanly in `colab/v2/job_a_health.py`** with double protection: (1) explicit `use_kernels=False` on `AutoModel.from_pretrained(...)` (with `transformers 4.x` fallback), AND (2) rebuilding a pure-PyTorch CPU skeleton via `AutoModel.from_config(cfg, attn_implementation="eager")` + `load_state_dict(best_state)` before `torch.onnx.export`! Covered by new unit tests (`14/14` `colab/v2/tests` + `80/80` legacy `colab/tests` PASS).
 
 ---
 

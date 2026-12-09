@@ -14,6 +14,7 @@ import {
   selectCommunityVersion,
   type TrendScopeMode,
 } from "./cluster_trends.ts";
+import { ClusterTrendsNamer } from "./cluster_trends_namer.ts";
 import { createDidKeyResolver } from "./did_resolver.ts";
 import {
   S17CatalogEngine,
@@ -139,6 +140,7 @@ let activeCatalogEngine: S17CatalogEngine | null = null;
 let activeLiveOnboarding: LiveOnboardingEngine | null = null;
 let activeVectorStore: IntelVectorStore | null = null;
 let activeClusterTrends: ClusterTrendsEngine | null = null;
+let activeTrendsNamer: ClusterTrendsNamer | null = null;
 let authorModeAggregateStats: { total: number; active: number } | null = null;
 const publicFollowsCache = new Map<string, { expiresAt: number; dids: string[] }>();
 
@@ -149,6 +151,10 @@ export function installVectorStore(store: IntelVectorStore | null) {
 
 export function installClusterTrendsEngine(engine: ClusterTrendsEngine | null) {
   activeClusterTrends = engine;
+}
+
+export function installClusterTrendsNamer(namer: ClusterTrendsNamer | null) {
+  activeTrendsNamer = namer;
 }
 
 export function installCatalogEngine(engine: S17CatalogEngine | null) {
@@ -408,7 +414,12 @@ export async function refreshServingCache(): Promise<{
   let nextClusterTrends = activeClusterTrends;
   try {
     const loadedTrends = await loadClusterTrendsFromClickHouse(queryJsonEachRow, safeVersion);
-    if (loadedTrends) nextClusterTrends = loadedTrends;
+    if (loadedTrends) {
+      const namer = activeTrendsNamer ?? (process.env.GEMINI_API_KEY ? new ClusterTrendsNamer() : null);
+      if (namer && !activeTrendsNamer) activeTrendsNamer = namer;
+      await loadedTrends.enrichWithNamerAndSidecar({ namer });
+      nextClusterTrends = loadedTrends;
+    }
   } catch {
     // Cluster trends tables may not yet be applied on older deployments; keep existing engine.
   }
@@ -2187,7 +2198,12 @@ export function createApiHandler(options: {
           s17_scenes: engine.bundle.scenes.length,
           ...(live ? live.describe() : { onboarding_engine: "static" }),
         } : {}),
-        ...(clusterTrends ? { cluster_trends: clusterTrends.describe() } : {}),
+        ...(clusterTrends ? {
+          cluster_trends: {
+            ...clusterTrends.describe(),
+            ...(activeTrendsNamer ? { namer_active: activeTrendsNamer.isActive, namer_budget: activeTrendsNamer.getBudgetState() } : {}),
+          },
+        } : {}),
       });
       const method = path.startsWith("/xrpc/") ? path.slice(6) : "blue.catbird.intel.getCommunity";
       const viewer = await authenticate(request, method);

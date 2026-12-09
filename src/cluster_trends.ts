@@ -4,6 +4,26 @@ import {
   passesControls,
   type ServingControls,
 } from "./serving_contract.ts";
+import {
+  type ActiveTrendHint,
+  type ClusterTrendsNamer,
+  type NamerBatchResult,
+  type TrendCategory,
+  type TrendNamerInput,
+} from "./cluster_trends_namer.ts";
+import {
+  cosineI8,
+  fetchSidecarEmbeddings,
+  meanQuantizedVectors,
+  quantizedBytes,
+  type QuantizedVector256,
+} from "./vector_store.ts";
+
+// Calibrated on live sample_bursts.json via eg2_m2v_bsky_256d_int8.onnx (#53):
+// deterministic semantic merge WITHOUT Decision 1 requires >= 0.85 so distinct same-brand
+// stories (e.g. Apple Jony Ive iPhone vs Vision Pro at 0.8252) never falsely merge, while
+// clean paraphrases (Sonic 4 at 0.8912) merge cleanly. Stage-1 D1 uses >= 0.65 as a candidate hint.
+export const DEFAULT_SEMANTIC_DEDUP_COSINE = 0.85;
 
 export type TrendChannel = "anchor" | "link" | "tag" | "entity" | "multi";
 export type TrendScopeMode = "auto" | "community" | "scene";
@@ -74,6 +94,9 @@ export interface ClusterTrendCandidateRow {
   signal_key: string;
   display_label: string;
   summary?: string;
+  category?: TrendCategory;
+  embedding?: QuantizedVector256 | null;
+  merge_group_key?: string;
   evidence_fingerprint: string;
   authors_6h: number;
   posts_6h: number;
@@ -114,6 +137,9 @@ export interface SceneTrendCandidateRow {
   signal_key: string;
   display_label: string;
   summary?: string;
+  category?: TrendCategory;
+  embedding?: QuantizedVector256 | null;
+  merge_group_key?: string;
   evidence_fingerprint: string;
   source_communities: number[];
   distinct_communities: number;
@@ -198,8 +224,12 @@ export interface ClusterTrendItem {
   sourceCommunityIds?: number[];
   channel: TrendChannel;
   signalKey: string;
+  displayName: string;
+  description?: string;
+  category?: TrendCategory;
   label: string;
   summary?: string;
+  feedUri: string;
   evidenceFingerprint: string;
   metrics: ClusterTrendMetrics;
   anchorPost?: { post: string };
@@ -261,6 +291,7 @@ export interface ClusterTrendsQueryOptions {
   sparseAuthorThreshold?: number;
   minLocalTrends?: number;
   rollupTargetPerCommunity?: number;
+  semanticCosineThreshold?: number;
   includePosts?: boolean;
   samplePostLimit?: number;
   limit?: number;
@@ -494,11 +525,14 @@ interface InternalTrend {
   signalKey: string;
   label: string;
   summary: string;
+  category?: TrendCategory;
   evidenceFingerprint: string;
   metrics: ClusterTrendMetrics;
   anchorUri: string;
   postUris: string[];
   labelTokens: Set<string>;
+  embedding?: QuantizedVector256 | null;
+  mergeGroupKey?: string;
 }
 
 function candidateToInternal(
@@ -524,6 +558,7 @@ function candidateToInternal(
     signalKey: row.signal_key,
     label: row.display_label,
     summary: row.summary ?? "",
+    ...(row.category ? { category: row.category } : {}),
     evidenceFingerprint: row.evidence_fingerprint,
     metrics: {
       authors6h: row.authors_6h,
@@ -545,6 +580,8 @@ function candidateToInternal(
     anchorUri: row.anchor_uri,
     postUris,
     labelTokens,
+    ...(row.embedding ? { embedding: row.embedding } : {}),
+    ...(row.merge_group_key ? { mergeGroupKey: row.merge_group_key } : {}),
   };
 }
 
@@ -574,6 +611,7 @@ function sceneRowToInternal(
     signalKey: row.signal_key,
     label: row.display_label,
     summary: row.summary ?? "",
+    ...(row.category ? { category: row.category } : {}),
     evidenceFingerprint: row.evidence_fingerprint,
     metrics: {
       authors6h: row.authors_6h,
@@ -595,10 +633,18 @@ function sceneRowToInternal(
     anchorUri: row.anchor_uri,
     postUris,
     labelTokens,
+    ...(row.embedding ? { embedding: row.embedding } : {}),
+    ...(row.merge_group_key ? { mergeGroupKey: row.merge_group_key } : {}),
   };
 }
 
-function areTrendsDuplicate(a: InternalTrend, b: InternalTrend, sameCommunity: boolean): boolean {
+function areTrendsDuplicate(
+  a: InternalTrend,
+  b: InternalTrend,
+  sameCommunity: boolean,
+  semanticCosineThreshold = DEFAULT_SEMANTIC_DEDUP_COSINE,
+): boolean {
+  if (a.mergeGroupKey && b.mergeGroupKey && a.mergeGroupKey === b.mergeGroupKey) return true;
   if (a.dedupKey === b.dedupKey) return true;
   if (a.anchorUri && b.anchorUri && a.anchorUri === b.anchorUri) return true;
   const setA = new Set(a.postUris);
@@ -607,11 +653,17 @@ function areTrendsDuplicate(a: InternalTrend, b: InternalTrend, sameCommunity: b
   if (uriOverlap >= (sameCommunity ? 0.35 : 0.30)) return true;
   const tokJaccard = jaccard(a.labelTokens, b.labelTokens);
   if (tokJaccard >= 0.65) return true;
+  if (a.embedding && b.embedding && cosineI8(quantizedBytes(a.embedding), quantizedBytes(b.embedding)) >= semanticCosineThreshold) {
+    return true;
+  }
   return false;
 }
 
-/** Merge corroborating multi-channel bursts inside one community (e.g. link + entity/tag). */
-export function mergeIntraClusterTrends(items: InternalTrend[]): InternalTrend[] {
+/** Merge corroborating multi-channel bursts inside one community (e.g. link + entity/tag or semantic match). */
+export function mergeIntraClusterTrends(
+  items: InternalTrend[],
+  semanticCosineThreshold = DEFAULT_SEMANTIC_DEDUP_COSINE,
+): InternalTrend[] {
   const sorted = [...items].sort(
     (a, b) =>
       b.metrics.rankScore - a.metrics.rankScore ||
@@ -620,7 +672,7 @@ export function mergeIntraClusterTrends(items: InternalTrend[]): InternalTrend[]
   );
   const merged: InternalTrend[] = [];
   for (const item of sorted) {
-    const existing = merged.find((prev) => areTrendsDuplicate(prev, item, true));
+    const existing = merged.find((prev) => areTrendsDuplicate(prev, item, true, semanticCosineThreshold));
     if (!existing) {
       merged.push({ ...item, postUris: [...item.postUris], alsoTrendingInCommunityIds: [...item.alsoTrendingInCommunityIds] });
       continue;
@@ -639,13 +691,18 @@ export function mergeIntraClusterTrends(items: InternalTrend[]): InternalTrend[]
       rankScore: Number((Math.max(existing.metrics.rankScore, item.metrics.rankScore) * 1.15).toFixed(3)),
     };
     if (!existing.anchorUri && item.anchorUri) existing.anchorUri = item.anchorUri;
+    if (!existing.embedding && item.embedding) existing.embedding = item.embedding;
+    if (!existing.category && item.category) existing.category = item.category;
     for (const tok of item.labelTokens) existing.labelTokens.add(tok);
   }
   return merged;
 }
 
 /** Deduplicate identical stories across multiple requested communities, preserving cross-cluster provenance. */
-export function dedupCrossClusterTrends(items: InternalTrend[]): InternalTrend[] {
+export function dedupCrossClusterTrends(
+  items: InternalTrend[],
+  semanticCosineThreshold = DEFAULT_SEMANTIC_DEDUP_COSINE,
+): InternalTrend[] {
   const sorted = [...items].sort(
     (a, b) =>
       b.metrics.rankScore - a.metrics.rankScore ||
@@ -655,7 +712,7 @@ export function dedupCrossClusterTrends(items: InternalTrend[]): InternalTrend[]
   );
   const kept: InternalTrend[] = [];
   for (const item of sorted) {
-    const existing = kept.find((prev) => areTrendsDuplicate(prev, item, false));
+    const existing = kept.find((prev) => areTrendsDuplicate(prev, item, false, semanticCosineThreshold));
     if (!existing) {
       kept.push({ ...item, postUris: [...item.postUris], alsoTrendingInCommunityIds: [...item.alsoTrendingInCommunityIds] });
       continue;
@@ -702,6 +759,7 @@ function finalizeTrendItem(
   if (internal.postUris.length > 0 && visiblePostUris.length === 0 && !anchorVisible) {
     return null;
   }
+  const feedUri = buildTrendFeedUri(internal.trendId);
   return {
     trendId: internal.trendId,
     dedupKey: internal.dedupKey,
@@ -714,8 +772,12 @@ function finalizeTrendItem(
     ...(internal.sourceCommunityIds ? { sourceCommunityIds: internal.sourceCommunityIds } : {}),
     channel: internal.channel,
     signalKey: internal.signalKey,
+    displayName: internal.label,
+    ...(internal.summary ? { description: internal.summary } : {}),
+    ...(internal.category ? { category: internal.category } : {}),
     label: internal.label,
     ...(internal.summary ? { summary: internal.summary } : {}),
+    feedUri,
     evidenceFingerprint: internal.evidenceFingerprint,
     metrics: internal.metrics,
     ...(anchorVisible ? { anchorPost: { post: anchorVisible } } : {}),
@@ -723,7 +785,7 @@ function finalizeTrendItem(
       ? visiblePostUris.slice(0, opts.samplePostLimit).map((post) => ({ post }))
       : [],
     feedParams: {
-      feed: buildTrendFeedUri(internal.trendId),
+      feed: feedUri,
       trendId: internal.trendId,
       communityId: internal.communityId,
     },
@@ -737,6 +799,8 @@ export class ClusterTrendsEngine {
   private readonly postsByTrendId = new Map<string, ClusterTrendPostRow[]>();
   private readonly noUnauthByUri = new Map<string, number>();
   private readonly metaByCommunity = new Map<number, CommunityLookupMeta>();
+  private readonly rejectedTrendIds = new Set<string>();
+  private sidecarEmbeddingsLoaded = 0;
   readonly version: string;
   readonly refreshedAt: string;
 
@@ -797,7 +861,137 @@ export class ClusterTrendsEngine {
       communitiesWithTrends: this.byCommunity.size,
       scenesWithTrends: this.byScene.size,
       totalIndexedTrends: this.byTrendId.size,
+      sidecarEmbeddingsLoaded: this.sidecarEmbeddingsLoaded,
+      namerRejectedTrends: this.rejectedTrendIds.size,
     };
+  }
+
+  /**
+   * Enrich indexed community & scene trends with:
+   * 1) 256d INT8 embeddings from the local ONNX CPU sidecar (127.0.0.1:3211) for semantic dedup, and
+   * 2) Optional Gemini Decision 1 gating + Flash-Lite naming via ClusterTrendsNamer.
+   * Graceful no-op when sidecar is offline or GEMINI_API_KEY is unset.
+   */
+  async enrichWithNamerAndSidecar(options: {
+    namer?: ClusterTrendsNamer | null;
+    sidecarUrl?: string;
+    fetchImpl?: typeof fetch;
+    activeTrends?: readonly ActiveTrendHint[];
+    sampleTextsByTrendId?: ReadonlyMap<string, { anchorText?: string; samplePostTexts?: string[] }>;
+    timeoutMs?: number;
+  } = {}): Promise<{ embeddedCount: number; namerResult: NamerBatchResult | null }> {
+    const allCommunityRows: ClusterTrendCandidateRow[] = [];
+    for (const rows of this.byCommunity.values()) allCommunityRows.push(...rows);
+    const allSceneRows: SceneTrendCandidateRow[] = [];
+    for (const rows of this.byScene.values()) allSceneRows.push(...rows);
+
+    // Embed each burst's individual post texts in one /embed_batch call and average per burst
+    // (`post_mean_unit`), which empirically beats raw concatenated text on live bursts (#53).
+    const textsToEmbed: string[] = [];
+    const targetSpans: { row: ClusterTrendCandidateRow | SceneTrendCandidateRow; start: number; count: number }[] = [];
+    for (const row of [...allCommunityRows, ...allSceneRows]) {
+      if (row.embedding) continue;
+      const extra = options.sampleTextsByTrendId?.get(row.trend_id);
+      const postTexts = [
+        ...(extra?.anchorText ? [extra.anchorText] : []),
+        ...(extra?.samplePostTexts ?? []).slice(0, 4),
+      ]
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const fallbackText = [row.display_label, row.summary ?? ""]
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .join(" — ");
+      const unitTexts = postTexts.length > 0 ? postTexts : fallbackText ? [fallbackText] : [];
+      if (unitTexts.length === 0) continue;
+      targetSpans.push({ row, start: textsToEmbed.length, count: unitTexts.length });
+      textsToEmbed.push(...unitTexts);
+    }
+
+    let embeddedCount = 0;
+    if (textsToEmbed.length > 0 && (options.sidecarUrl || process.env.EG2_SIDECAR_URL !== "disabled")) {
+      const vectors = await fetchSidecarEmbeddings(textsToEmbed, {
+        sidecarUrl: options.sidecarUrl,
+        fetchImpl: options.fetchImpl,
+        timeoutMs: options.timeoutMs ?? 400,
+      });
+      for (const span of targetSpans) {
+        const slice = vectors.slice(span.start, span.start + span.count).filter((v): v is QuantizedVector256 => v !== null);
+        const pooled = meanQuantizedVectors(slice);
+        if (!pooled) continue;
+        span.row.embedding = pooled;
+        const indexed = this.byTrendId.get(span.row.trend_id);
+        if (indexed) indexed.embedding = pooled;
+        embeddedCount++;
+      }
+      this.sidecarEmbeddingsLoaded += embeddedCount;
+    }
+
+    if (!options.namer || allCommunityRows.length === 0) {
+      return { embeddedCount, namerResult: null };
+    }
+
+    const inputs: TrendNamerInput[] = allCommunityRows.map((row) => {
+      const extra = options.sampleTextsByTrendId?.get(row.trend_id);
+      return {
+        burstId: row.trend_id,
+        dedupKey: computeDedupKey(row),
+        communityId: row.community,
+        communityLabel: row.community_label,
+        sceneSlug: row.scene_slug || undefined,
+        isPoliticalCommunity: row.is_political_comm === 1,
+        channel: row.channel,
+        signalKey: row.signal_key,
+        displayLabel: row.display_label,
+        summary: row.summary,
+        evidenceFingerprint: row.evidence_fingerprint,
+        authors6h: row.authors_6h,
+        posts6h: row.posts_6h,
+        lift: row.lift,
+        burstZ: row.burst_z,
+        globalReplies: row.global_replies,
+        globalQuotes: row.global_quotes,
+        dunkRatio: row.dunk_ratio,
+        anchorUri: row.anchor_uri || undefined,
+        anchorText: extra?.anchorText,
+        postUris: row.post_uris,
+        samplePostTexts: extra?.samplePostTexts,
+        embedding: row.embedding ?? null,
+      };
+    });
+
+    const namerResult = await options.namer.processBursts(inputs, options.activeTrends ?? []);
+    const groupKeyByBurstId = new Map<string, string>();
+    for (let g = 0; g < namerResult.mergeGroups.length; g++) {
+      const group = namerResult.mergeGroups[g]!;
+      const groupKey = `merge:${[...group].sort().join("+")}`;
+      for (const id of group) groupKeyByBurstId.set(id, groupKey);
+    }
+
+    for (const row of allCommunityRows) {
+      const entry = namerResult.entries.get(row.trend_id);
+      if (!entry) continue;
+      if (!entry.gatePass) {
+        this.rejectedTrendIds.add(row.trend_id);
+        continue;
+      }
+      this.rejectedTrendIds.delete(row.trend_id);
+      if (entry.displayName) row.display_label = entry.displayName;
+      if (entry.description) row.summary = entry.description;
+      row.category = entry.category;
+      const mg = groupKeyByBurstId.get(row.trend_id);
+      if (mg) row.merge_group_key = mg;
+
+      const indexed = this.byTrendId.get(row.trend_id);
+      if (indexed) {
+        if (entry.displayName) indexed.label = entry.displayName;
+        if (entry.description) indexed.summary = entry.description;
+        indexed.category = entry.category;
+        if (mg) indexed.mergeGroupKey = mg;
+      }
+    }
+
+    return { embeddedCount, namerResult };
   }
 
   getClusterTrends(options: ClusterTrendsQueryOptions): ClusterTrendsResponse {
@@ -811,6 +1005,7 @@ export class ClusterTrendsEngine {
     const sparseAuthorThreshold = options.sparseAuthorThreshold ?? 40;
     const minLocalTrends = options.minLocalTrends ?? 3;
     const rollupTargetPerCommunity = options.rollupTargetPerCommunity ?? 5;
+    const semanticCosineThreshold = options.semanticCosineThreshold ?? DEFAULT_SEMANTIC_DEDUP_COSINE;
     const includePosts = options.includePosts !== false;
     const samplePostLimit = Math.max(1, Math.min(20, options.samplePostLimit ?? 5));
     const limit = Math.max(1, Math.min(50, options.limit ?? 15));
@@ -855,9 +1050,9 @@ export class ClusterTrendsEngine {
         const rawRows = this.byCommunity.get(cid) ?? [];
         const meta = this.metaByCommunity.get(cid);
         const gated = rawRows
-          .filter((row) => passesTrendQualityGate(row, gateOpts).ok)
+          .filter((row) => !this.rejectedTrendIds.has(row.trend_id) && passesTrendQualityGate(row, gateOpts).ok)
           .map((row) => candidateToInternal(row, "community"));
-        const localTrends = mergeIntraClusterTrends(gated);
+        const localTrends = mergeIntraClusterTrends(gated, semanticCosineThreshold);
         collected.push(...localTrends);
 
         // Sparse-cluster scene_slug rollup when scope === 'auto'
@@ -882,7 +1077,7 @@ export class ClusterTrendsEngine {
             let added = 0;
             for (const sc of sceneCandidates) {
               if (added >= needed) break;
-              if (localTrends.some((loc) => areTrendsDuplicate(loc, sc, false))) continue;
+              if (localTrends.some((loc) => areTrendsDuplicate(loc, sc, false, semanticCosineThreshold))) continue;
               collected.push(sc);
               added++;
             }
@@ -900,7 +1095,7 @@ export class ClusterTrendsEngine {
     }
 
     if (dedup) {
-      collected = dedupCrossClusterTrends(collected);
+      collected = dedupCrossClusterTrends(collected, semanticCosineThreshold);
     } else {
       collected.sort(
         (a, b) =>

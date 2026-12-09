@@ -267,6 +267,164 @@ function quantizedFromParts(modelId: string, scaleFp16: number, bytes: Uint8Arra
   };
 }
 
+export function normalizeSidecarUrl(baseOrEndpoint: string, path: "/embed" | "/embed_batch" = "/embed"): string {
+  const trimmed = baseOrEndpoint.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/embed_batch") || trimmed.endsWith("/embed")) {
+    if (path === "/embed_batch") {
+      return trimmed.endsWith("/embed") ? `${trimmed.slice(0, -6)}/embed_batch` : trimmed;
+    }
+    return trimmed.endsWith("/embed_batch") ? `${trimmed.slice(0, -12)}/embed` : trimmed;
+  }
+  return `${trimmed}${path}`;
+}
+
+function parseQuantizedSidecarItem(
+  candidate: unknown,
+  modelId: string,
+): QuantizedVector256 | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const obj = candidate as Record<string, unknown>;
+  if (!Number.isInteger(obj.scaleFp16) || typeof obj.q8B64 !== "string") return null;
+  try {
+    const vector: QuantizedVector256 = {
+      modelId,
+      dims: INTEL_VECTOR_DIMS,
+      scaleFp16: obj.scaleFp16 as number,
+      q8Bytes: { $bytes: obj.q8B64 },
+    };
+    quantizedBytes(vector);
+    return vector;
+  } catch {
+    return null;
+  }
+}
+
+export interface SidecarEmbedOptions {
+  sidecarUrl?: string;
+  modelId?: string;
+  timeoutMs?: number;
+  batchSize?: number;
+  preferBatchEndpoint?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Compute L2-normalized mean of multiple quantized 256d vectors (`post_mean_unit`).
+ * Empirically outperforms raw concatenated-text embedding on multi-post bursts (#53).
+ */
+export function meanQuantizedVectors(
+  vectors: readonly QuantizedVector256[],
+  modelId = "eg2-m2v-bsky-256d-int8",
+): QuantizedVector256 | null {
+  if (vectors.length === 0) return null;
+  if (vectors.length === 1) return vectors[0]!;
+  const sum = new Float64Array(INTEL_VECTOR_DIMS);
+  for (const vec of vectors) {
+    const f32 = dequantizeQ8(vec);
+    for (let i = 0; i < INTEL_VECTOR_DIMS; i++) sum[i] = sum[i]! + f32[i]!;
+  }
+  return quantizeFloat32ToQ8(sum, modelId);
+}
+
+let batchSidecarUnavailableUntil = 0;
+
+export function resetSidecarBackoffForTests(): void {
+  batchSidecarUnavailableUntil = 0;
+}
+
+/**
+ * Batch-embed texts via the local ONNX CPU / EG2 embed sidecar (127.0.0.1:3211).
+ * Tries `/embed_batch` (with `format: "quantized"`, up to 512 texts/req) when `preferBatchEndpoint`
+ * is true and falls back cleanly to `/embed` on 404/405. Returns null entries when the sidecar
+ * is offline or times out (never throws; applies 30s backoff when using default sidecar).
+ */
+export async function fetchSidecarEmbeddings(
+  texts: readonly string[],
+  options: SidecarEmbedOptions = {},
+): Promise<(QuantizedVector256 | null)[]> {
+  if (texts.length === 0) return [];
+  const isCustomUrl = Boolean(options.sidecarUrl || options.fetchImpl);
+  if (!isCustomUrl && Date.now() < batchSidecarUnavailableUntil) {
+    return Array(texts.length).fill(null);
+  }
+  const rawUrl = options.sidecarUrl ?? process.env.EG2_SIDECAR_URL ?? "http://127.0.0.1:3211/embed";
+  const modelId = options.modelId ?? "eg2-m2v-bsky-256d-int8";
+  const timeoutMs = options.timeoutMs ?? 400;
+  const batchSize = Math.max(1, Math.min(512, options.batchSize ?? 256));
+  const fetchFn = options.fetchImpl ?? fetch;
+  const preferBatch = options.preferBatchEndpoint ?? true;
+
+  const out: (QuantizedVector256 | null)[] = Array(texts.length).fill(null);
+  const nonEmptyIndices: number[] = [];
+  const cleanTexts: string[] = [];
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i]!.trim().slice(0, 4000);
+    if (t.length > 0) {
+      nonEmptyIndices.push(i);
+      cleanTexts.push(t);
+    }
+  }
+  if (cleanTexts.length === 0) return out;
+
+  let useBatchEndpoint = preferBatch && cleanTexts.length > 1;
+  for (let start = 0; start < cleanTexts.length; start += batchSize) {
+    const chunk = cleanTexts.slice(start, start + batchSize);
+    const attemptPost = async (endpoint: "/embed_batch" | "/embed") => {
+      const payload =
+        endpoint === "/embed_batch"
+          ? { texts: chunk, format: "quantized" }
+          : { texts: chunk.slice(0, 64) };
+      return fetchFn(normalizeSidecarUrl(rawUrl, endpoint), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    };
+    try {
+      let response = await attemptPost(useBatchEndpoint ? "/embed_batch" : "/embed");
+      if (useBatchEndpoint && (response.status === 404 || response.status === 405)) {
+        useBatchEndpoint = false;
+        // Re-chunk to /embed's 64-text limit cleanly.
+        for (let sub = 0; sub < chunk.length; sub += 64) {
+          const subChunk = chunk.slice(sub, sub + 64);
+          const subRes = await fetchFn(normalizeSidecarUrl(rawUrl, "/embed"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ texts: subChunk }),
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!subRes.ok) {
+            if (!isCustomUrl) batchSidecarUnavailableUntil = Date.now() + 30_000;
+            return out;
+          }
+          const subBody = (await subRes.json()) as Record<string, unknown>;
+          const subList = Array.isArray(subBody.embeddings) ? subBody.embeddings : null;
+          if (!subList || subList.length !== subChunk.length) return out;
+          for (let k = 0; k < subChunk.length; k++) {
+            out[nonEmptyIndices[start + sub + k]!] = parseQuantizedSidecarItem(subList[k], modelId);
+          }
+        }
+        continue;
+      }
+      if (!response.ok) {
+        if (!isCustomUrl) batchSidecarUnavailableUntil = Date.now() + 30_000;
+        return out;
+      }
+      const body = (await response.json()) as Record<string, unknown>;
+      const list = Array.isArray(body.embeddings) ? body.embeddings : null;
+      if (!list || list.length !== chunk.length) return out;
+      for (let j = 0; j < chunk.length; j++) {
+        out[nonEmptyIndices[start + j]!] = parseQuantizedSidecarItem(list[j], modelId);
+      }
+    } catch {
+      if (!isCustomUrl) batchSidecarUnavailableUntil = Date.now() + 30_000;
+      return out;
+    }
+  }
+  return out;
+}
+
 export class IntelVectorStore {
   readonly didToPid: Map<string, number>;
   readonly pidToDid: string[];
@@ -600,7 +758,8 @@ export class IntelVectorStore {
 
   private async trySidecar(text: string): Promise<QuantizedVector256 | null> {
     if (Date.now() < this.sidecarUnavailableUntil) return null;
-    const url = process.env.EG2_SIDECAR_URL ?? "http://127.0.0.1:3211/embed";
+    const rawUrl = process.env.EG2_SIDECAR_URL ?? "http://127.0.0.1:3211/embed";
+    const url = normalizeSidecarUrl(rawUrl, "/embed");
     try {
       const response = await fetch(url, {
         method: "POST",
@@ -613,16 +772,8 @@ export class IntelVectorStore {
         return null;
       }
       const body = await response.json() as Record<string, unknown>;
-      const candidate = (Array.isArray(body.embeddings) ? body.embeddings[0] : Array.isArray(body.vectors) ? body.vectors[0] : body) as Record<string, unknown> | undefined;
-      if (!candidate || !Number.isInteger(candidate.scaleFp16) || typeof candidate.q8B64 !== "string") return null;
-      const vector: QuantizedVector256 = {
-        modelId: this.manifest.modelId,
-        dims: INTEL_VECTOR_DIMS,
-        scaleFp16: candidate.scaleFp16 as number,
-        q8Bytes: { $bytes: candidate.q8B64 },
-      };
-      quantizedBytes(vector);
-      return vector;
+      const candidate = (Array.isArray(body.embeddings) ? body.embeddings[0] : Array.isArray(body.vectors) ? body.vectors[0] : body);
+      return parseQuantizedSidecarItem(candidate, this.manifest.modelId);
     } catch {
       this.sidecarUnavailableUntil = Date.now() + 30_000;
       return null;

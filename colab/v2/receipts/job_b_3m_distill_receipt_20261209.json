@@ -1,0 +1,76 @@
+{
+  "stage": "job_b_static_mlp_distill",
+  "train_rows": 2550000,
+  "val_rows": 450000,
+  "compact_vocab_size": 65536,
+  "max_length": 96,
+  "epochs": 25,
+  "train_seconds": 580.09,
+  "val_mean_cosine_vs_eg2": 0.8261,
+  "val_pairwise_spearman_r": 0.8552,
+  "val_top10_neighbor_recall": 0.251,
+  "fp32_onnx_mb": 65.26,
+  "int8_onnx_mb": 16.32,
+  "cpu_int8_1t": {
+    "threads": 1,
+    "pt_onnx_mean_cos": 0.997047,
+    "b1_ms_per_post": 0.106,
+    "b32_ms_per_post": 0.0367,
+    "b32_posts_per_sec": 27242.4
+  },
+  "cpu_int8_4t": {
+    "threads": 4,
+    "pt_onnx_mean_cos": 0.997047,
+    "b1_ms_per_post": 0.1,
+    "b32_ms_per_post": 0.0226,
+    "b32_posts_per_sec": 44265.2
+  },
+  "total_seconds": 957.86,
+  "source_day": "2026-12-08",
+  "download": {
+    "file_id": "1WYns-FY3D_WcBNojDfuXJQy0WqjVNH_w",
+    "path": "/content/catbird_v2/out/2026-12-08_posts.parquet",
+    "bytes": 602061890,
+    "sha256": "bac725dbc369aca8a622ed14741479e59764a8dfc860f394789c55e94e76ebfb",
+    "seconds": 8.047,
+    "mb_per_sec": 71.36
+  },
+  "teacher_embed": {
+    "rows": 3000000,
+    "seconds": 11209.75,
+    "posts_per_sec": 267.6,
+    "batch_size": 256,
+    "peak_vram_gb": 8.18
+  },
+  "bundle_mb": 18.18,
+  "bundle_sha256": "80df36c6a1350bfe2f86feb0e4b43c20b1eae7880c498579b65ea12826a297c1",
+  "drive_uploads": {
+    "bundle": {
+      "file_id": "1TaHz-UR-HX7e-fHSnnmLaUXg5_0sFh25",
+      "name": "job_b_embedder_bundle.tar.gz",
+      "bytes": 19060041,
+      "sha256": "80df36c6a1350bfe2f86feb0e4b43c20b1eae7880c498579b65ea12826a297c1",
+      "md5": "3a0ee1a90da854b427e5f1c105d2932c",
+      "seconds": 2.336,
+      "mb_per_sec": 7.78
+    },
+    "int8_onnx": {
+      "file_id": "1tfrQ_kfYwMRV0OC26H64rsLWiQvebdB5",
+      "name": "eg2_m2v_bsky_256d_int8.onnx",
+      "bytes": 17114454,
+      "sha256": "188ee640ae19bee8be4769c7227533e83cb2bc183ad2da4f402a5d8a489243d1",
+      "md5": "2de5e55b0967f5d7dcccd89a76d6090d",
+      "seconds": 1.908,
+      "mb_per_sec": 8.56
+    },
+    "receipt": {
+      "file_id": "19aNCM8bpujgGx9A8s-ck1IPeThjCaSLs",
+      "name": "distill_m2v_receipt.json",
+      "bytes": 1174,
+      "sha256": "4a1f2358c109c7a49fb99bb215fdf669169116279ccb8bfa05d546de69394c31",
+      "md5": "f8514a3dc70cc8c2dba8d1d117ff2dd8",
+      "seconds": 1.697,
+      "mb_per_sec": 0.0
+    }
+  }
+}

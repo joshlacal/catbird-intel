@@ -1,0 +1,217 @@
+{
+  "benchmark": "eg2_m2v_embed_sidecar_sample_bursts",
+  "date_utc": "2026-12-09T22:13:43Z",
+  "model_dir": "/Users/joshlacalamito/catbird-lake-local/models/eg2-m2v-bsky-256d",
+  "model_name": "eg2-m2v-bsky-256d-int8",
+  "torch_imported": false,
+  "transformers_imported": false,
+  "load_ms": 474.4,
+  "rss_mb_macos": 419.02,
+  "health_response": {
+    "ok": true,
+    "model": "eg2-m2v-bsky-256d-int8",
+    "dims": 256,
+    "vocabSize": 65536,
+    "maxLength": 96,
+    "threads": 2,
+    "backend": "onnxruntime-int8",
+    "rssMb": 430.61
+  },
+  "quantization_roundtrip_mean_cos": 0.999967,
+  "dynamic_vs_pad96_max_abs_diff": 0.0,
+  "http_embed_b1_ms": 0.497,
+  "http_embed_batch_25_with_f32_ms": 4.251,
+  "inproc_b64_ms": 1.512,
+  "inproc_b64_posts_per_sec": 42328.0,
+  "burst_count": 25,
+  "total_posts_embedded": 82,
+  "post_mean_unit": {
+    "representation": "post_mean_unit",
+    "dup_pairs": [
+      {
+        "a": "c1033_link_apple_eu_antitrust_2b",
+        "b": "c1033_entity_app_store_eu_fine",
+        "cos": 0.6749,
+        "group": "apple_eu_antitrust_2b"
+      },
+      {
+        "a": "c178_anchor_sonic4_trailer",
+        "b": "c248_link_sonic4_trailer",
+        "cos": 0.0751,
+        "group": "sonic4_trailer"
+      }
+    ],
+    "nondup_count": 298,
+    "nondup_min": -0.3578,
+    "nondup_median": 0.0613,
+    "nondup_p90": 0.2893,
+    "nondup_p95": 0.3891,
+    "nondup_p99": 0.5929,
+    "nondup_max": 0.8252,
+    "top_nondup_pairs": [
+      {
+        "a": "c1033_link_apple_jony_ive_glass_iphone",
+        "b": "c1033_entity_vision_pro",
+        "cos": 0.8252,
+        "group": null
+      },
+      {
+        "a": "c442_entity_john_cassavetes_botd",
+        "b": "c442_entity_jamie_foxx_fight_for_84",
+        "cos": 0.7524,
+        "group": null
+      },
+      {
+        "a": "c178_anchor_good_morning_banter",
+        "b": "c165_anchor_birthday_artshare_promo",
+        "cos": 0.6348,
+        "group": null
+      },
+      {
+        "a": "c140_entity_tony_brothers_nba",
+        "b": "c33_entity_trent_real_madrid",
+        "cos": 0.5916,
+        "group": null
+      },
+      {
+        "a": "c432_link_euclid_roman_slider",
+        "b": "c432_link_natures_10_2026",
+        "cos": 0.5744,
+        "group": null
+      },
+      {
+        "a": "c1033_link_apple_jony_ive_glass_iphone",
+        "b": "c1033_entity_motorola_pantone",
+        "cos": 0.5584,
+        "group": null
+      },
+      {
+        "a": "c1033_entity_vision_pro",
+        "b": "c1033_entity_motorola_pantone",
+        "cos": 0.528,
+        "group": null
+      },
+      {
+        "a": "c1033_link_apple_eu_antitrust_2b",
+        "b": "c1033_link_apple_jony_ive_glass_iphone",
+        "cos": 0.5056,
+        "group": null
+      }
+    ]
+  },
+  "concat_text_unit": {
+    "representation": "concat_text_unit",
+    "dup_pairs": [
+      {
+        "a": "c1033_link_apple_eu_antitrust_2b",
+        "b": "c1033_entity_app_store_eu_fine",
+        "cos": 0.5599,
+        "group": "apple_eu_antitrust_2b"
+      },
+      {
+        "a": "c178_anchor_sonic4_trailer",
+        "b": "c248_link_sonic4_trailer",
+        "cos": 0.076,
+        "group": "sonic4_trailer"
+      }
+    ],
+    "nondup_count": 298,
+    "nondup_min": -0.2287,
+    "nondup_median": 0.1181,
+    "nondup_p90": 0.3242,
+    "nondup_p95": 0.4182,
+    "nondup_p99": 0.6067,
+    "nondup_max": 0.7537,
+    "top_nondup_pairs": [
+      {
+        "a": "c178_anchor_good_morning_banter",
+        "b": "c178_tag_wednesday_routine",
+        "cos": 0.7537,
+        "group": null
+      },
+      {
+        "a": "c442_entity_john_cassavetes_botd",
+        "b": "c442_entity_jamie_foxx_fight_for_84",
+        "cos": 0.747,
+        "group": null
+      },
+      {
+        "a": "c1033_link_apple_jony_ive_glass_iphone",
+        "b": "c1033_entity_vision_pro",
+        "cos": 0.707,
+        "group": null
+      },
+      {
+        "a": "c140_entity_tony_brothers_nba",
+        "b": "c33_entity_trent_real_madrid",
+        "cos": 0.6036,
+        "group": null
+      },
+      {
+        "a": "c1033_link_apple_eu_antitrust_2b",
+        "b": "c1033_link_apple_jony_ive_glass_iphone",
+        "cos": 0.5372,
+        "group": null
+      },
+      {
+        "a": "c432_link_euclid_roman_slider",
+        "b": "c432_link_natures_10_2026",
+        "cos": 0.5131,
+        "group": null
+      },
+      {
+        "a": "c1033_link_apple_jony_ive_glass_iphone",
+        "b": "c1033_entity_motorola_pantone",
+        "cos": 0.4982,
+        "group": null
+      },
+      {
+        "a": "c178_anchor_good_morning_banter",
+        "b": "c165_anchor_birthday_artshare_promo",
+        "cos": 0.4755,
+        "group": null
+      }
+    ]
+  },
+  "double_center_ablation": {
+    "dup_pairs": [
+      {
+        "a": "c1033_link_apple_eu_antitrust_2b",
+        "b": "c1033_entity_app_store_eu_fine",
+        "cos": 0.7746,
+        "group": "apple_eu_antitrust_2b"
+      },
+      {
+        "a": "c178_anchor_sonic4_trailer",
+        "b": "c248_link_sonic4_trailer",
+        "cos": 0.4854,
+        "group": "sonic4_trailer"
+      }
+    ],
+    "nondup_median": 0.5429,
+    "nondup_max": 0.874
+  },
+  "paraphrase_sanity": {
+    "sonic4_paraphrase": 0.8912,
+    "apple_eu_paraphrase": 0.7598,
+    "unrelated_apple_vs_football": 0.2459,
+    "unrelated_sonic_vs_css": 0.162
+  },
+  "dedup_design_notes": {
+    "sonic4_burst_finding": "c248_link_sonic4_trailer sample_posts contain ONLY reaction text ('It looks so dumb and I mean that as a compliment youtu.be/lbnbHkpQRPw', 'once more, looks fucking garbage 10/10') with zero mentions of Sonic/trailer; text-only cosine is 0.0751, whereas Sonic 4 paraphrases score 0.8912. Therefore semantic dedup MUST be layered with canonical URL/YouTube-ID matching.",
+    "recommended_representation": "post_mean_unit (L2-normalized mean of anchor+sample post embeddings); outperforms raw concat (Apple EU dup 0.6749 vs 0.5599; non-dup median 0.0613 vs 0.1181)",
+    "recommended_thresholds": {
+      "candidate_pair_to_decision1": 0.65,
+      "deterministic_only_merge_without_llm": 0.85
+    },
+    "double_centering_warning": "Do NOT subtract mu_posts a second time; student already outputs isotropic unit(eg2 - mu_posts). Double-centering inflates non-dup median 0.1181 -> 0.5429.",
+    "rss_breakdown_macos_mib": {
+      "python_numpy_ort_base": 44.3,
+      "gemma2_262k_bpe_tokenizer": 345.6,
+      "vocab_lut_int32": 7.5,
+      "int8_onnx_model": 11.1,
+      "total_loaded_rss_mib": 419.02,
+      "vs_pytorch_eg2_sidecar_mib": "~2100"
+    }
+  }
+}

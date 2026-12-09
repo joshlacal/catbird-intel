@@ -72,6 +72,222 @@ class TestDriveIOAndSafety(unittest.TestCase):
             self.assertEqual(rec["gpu"], "L4")
             self.assertTrue((out_dir / f"{runner.session_name}.runner_receipt.json").exists())
 
+    def test_gpu_fallback_resolution_and_validation(self) -> None:
+        self.assertEqual(CR.resolve_gpu_candidates(None, None), ["L4"])
+        self.assertEqual(CR.resolve_gpu_candidates(None, "G4,H100,A100"), ["G4", "H100", "A100"])
+        self.assertEqual(CR.resolve_gpu_candidates("G4", "H100,A100"), ["G4", "H100", "A100"])
+        self.assertEqual(CR.resolve_gpu_candidates("G4", "G4, H100, A100"), ["G4", "H100", "A100"])
+        with self.assertRaises(ValueError):
+            CR.validate_gpu_candidates(["G4", "BOGUS_GPU", "A100"], 3.0, False)
+        with self.assertRaises(ValueError):
+            CR.validate_gpu_candidates(["G4", "H100", "A100"], 5.0, approve_spend=False)
+
+    def test_live_streaming_redacts_tees_and_enforces_timeout(self) -> None:
+        import io
+        import os
+        import stat
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_cli = td_p / "fake_colab.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "if 'sleep_forever' in sys.argv:\n"
+                "    print('starting slow step', flush=True)\n"
+                "    time.sleep(15)\n"
+                "else:\n"
+                "    print('line-1 Bearer ya29.secret_stream_token_123456', flush=True)\n"
+                "    print('line-2 stderr ok', file=sys.stderr, flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = td_p / "out"
+            runner = CR.ColabSessionRunner(
+                colab_bin=str(fake_cli),
+                config_path=str(td_p / "cfg.json"),
+                gpu="L4",
+                cap=2.0,
+                execute=True,
+                out_dir=out_dir,
+            )
+            exec_log = out_dir / "stream.exec.log"
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc, out = runner._run_cli("exec", "ok", timeout=10, stream=True, extra_log_path=exec_log)
+            self.assertEqual(rc, 0)
+            self.assertIn("line-1", out)
+            self.assertIn("line-2 stderr ok", out)
+            self.assertNotIn("secret_stream_token_123456", out)
+            self.assertNotIn("secret_stream_token_123456", buf.getvalue())
+            self.assertNotIn("secret_stream_token_123456", exec_log.read_text("utf-8"))
+            self.assertNotIn("secret_stream_token_123456", runner.log_path.read_text("utf-8"))
+            self.assertIn("line-2 stderr ok", buf.getvalue())
+            self.assertIn("line-2 stderr ok", exec_log.read_text("utf-8"))
+
+            # Timeout kills subprocess group cleanly and returns rc=124
+            buf2 = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf2):
+                rc_to, out_to = runner._run_cli("exec", "sleep_forever", timeout=1, stream=True, extra_log_path=exec_log)
+            self.assertEqual(rc_to, 124)
+            self.assertIn("CLI timeout after 1s", out_to)
+
+    def test_gpu_fallback_503_to_a100_high_mem_with_orphan_checks(self) -> None:
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            state_file = td_p / "fake_state.json"
+            state_file.write_text(json.dumps({"active": 0, "calls": []}), encoding="utf-8")
+
+            fake_cli = td_p / "fake_colab_fb.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"sf = pathlib.Path({str(state_file)!r})\n"
+                "st = json.loads(sf.read_text())\n"
+                "args = sys.argv[1:]\n"
+                "st['calls'].append(args)\n"
+                "cmd = args[2] if len(args) > 2 and args[0] == '--config' else args[0]\n"
+                "if cmd == 'usage':\n"
+                "    rate = '5.40' if st['active'] else '0.00'\n"
+                "    print(f'Current balance: 7491.37 compute units\\nUsage rate: {rate}/hr\\nActive assignments: {st[\"active\"]}')\n"
+                "    rc = 0\n"
+                "elif cmd == 'sessions':\n"
+                "    print('Active session' if st['active'] else 'No active sessions')\n"
+                "    rc = 0\n"
+                "elif cmd == 'new':\n"
+                "    gpu = args[args.index('--gpu') + 1]\n"
+                "    if gpu in ('G4', 'H100'):\n"
+                "        print(f'HTTP 503 Service Unavailable for {gpu}', file=sys.stderr)\n"
+                "        rc = 1\n"
+                "    else:\n"
+                "        assert '--high-mem' in args, f'Expected --high-mem for A100, got {args}'\n"
+                "        st['active'] = 1\n"
+                "        print(f'Allocated {gpu} high-mem')\n"
+                "        rc = 0\n"
+                "elif cmd in ('upload', 'download'):\n"
+                "    rc = 0\n"
+                "elif cmd == 'exec':\n"
+                "    print('streamed-progress: batch 1/1 Bearer ya29.fake_tok_9876543210', flush=True)\n"
+                "    rc = 0\n"
+                "elif cmd == 'stop':\n"
+                "    st['active'] = 0\n"
+                "    print('Stopped')\n"
+                "    rc = 0\n"
+                "else:\n"
+                "    rc = 1\n"
+                "sf.write_text(json.dumps(st))\n"
+                "raise SystemExit(rc)\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = td_p / "out"
+            dummy = td_p / "job.py"
+            dummy.write_text("print('hi')\n", encoding="utf-8")
+            runner = CR.ColabSessionRunner(
+                colab_bin=str(fake_cli),
+                config_path=str(td_p / "cfg.json"),
+                gpu=None,
+                gpu_fallback="G4,H100,A100",
+                cap=3.0,
+                execute=True,
+                out_dir=out_dir,
+                retries_per_gpu=1,
+                retry_delay_s=0.0,
+            )
+            rec = runner.run_job(
+                entry_script=dummy,
+                extra_files=[],
+                env_vars={},
+                exec_timeout_s=3600,
+                download_files=[],
+                drive_mode="none",
+            )
+            self.assertEqual(rec["gpu"], "A100")
+            self.assertTrue(rec["high_mem"])
+            self.assertEqual(rec["gpu_candidates"], ["G4", "H100", "A100"])
+            self.assertEqual([a["gpu"] for a in rec["gpu_attempts"]], ["G4", "H100", "A100"])
+            self.assertEqual(rec["gpu_attempts"][0]["active_assignments_after"], 0)
+            self.assertEqual(rec["gpu_attempts"][1]["active_assignments_after"], 0)
+            self.assertEqual(rec["gpu_attempts"][2]["rc"], 0)
+            self.assertEqual(rec["usage_after"]["active_assignments"], 0)
+            # Cap 3.0 units @ 5.40/hr * 0.90 = 1800s
+            self.assertEqual(rec["bounded_exec_timeout_s"], 1800)
+            exec_log = (out_dir / f"{rec['session']}.exec.log").read_text("utf-8")
+            self.assertIn("streamed-progress: batch 1/1", exec_log)
+            self.assertNotIn("fake_tok_9876543210", exec_log)
+
+    def test_gpu_fallback_aborts_on_orphan_assignment(self) -> None:
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            state_file = td_p / "orphan_state.json"
+            state_file.write_text(json.dumps({"active": 0, "new_gpus": [], "stopped": 0}), encoding="utf-8")
+
+            fake_cli = td_p / "fake_colab_orphan.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"sf = pathlib.Path({str(state_file)!r})\n"
+                "st = json.loads(sf.read_text())\n"
+                "args = sys.argv[1:]\n"
+                "cmd = args[2] if len(args) > 2 and args[0] == '--config' else args[0]\n"
+                "if cmd == 'usage':\n"
+                "    print(f'Current balance: 7491.37 compute units\\nUsage rate: 0.00/hr\\nActive assignments: {st[\"active\"]}')\n"
+                "    rc = 0\n"
+                "elif cmd == 'sessions':\n"
+                "    print('orphan-g4' if st['active'] else 'No active sessions')\n"
+                "    rc = 0\n"
+                "elif cmd == 'new':\n"
+                "    gpu = args[args.index('--gpu') + 1]\n"
+                "    st['new_gpus'].append(gpu)\n"
+                "    st['active'] = 1  # leaked orphan assignment despite HTTP 503!\n"
+                "    print('HTTP 503 Service Unavailable', file=sys.stderr)\n"
+                "    rc = 1\n"
+                "elif cmd == 'stop':\n"
+                "    st['active'] = 0\n"
+                "    st['stopped'] += 1\n"
+                "    rc = 0\n"
+                "else:\n"
+                "    rc = 0\n"
+                "sf.write_text(json.dumps(st))\n"
+                "raise SystemExit(rc)\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IEXEC)
+
+            dummy = td_p / "job.py"
+            dummy.write_text("print('hi')\n", encoding="utf-8")
+            runner = CR.ColabSessionRunner(
+                colab_bin=str(fake_cli),
+                config_path=str(td_p / "cfg.json"),
+                gpu=None,
+                gpu_fallback="G4,H100,A100",
+                cap=3.0,
+                execute=True,
+                out_dir=td_p / "out",
+                retries_per_gpu=2,
+                retry_delay_s=0.0,
+            )
+            with self.assertRaisesRegex(RuntimeError, "prevent orphan leak"):
+                runner.run_job(
+                    entry_script=dummy,
+                    extra_files=[],
+                    env_vars={},
+                    exec_timeout_s=600,
+                    download_files=[],
+                    drive_mode="none",
+                )
+            final_st = json.loads(state_file.read_text("utf-8"))
+            self.assertEqual(final_st["new_gpus"], ["G4"])  # NEVER moved to H100!
+            self.assertEqual(final_st["stopped"], 1)         # finally stopped the orphan!
+            self.assertEqual(final_st["active"], 0)
+
 
 class TestJobAAndJobBMath(unittest.TestCase):
     def test_author_split_blocks_holdout_bucket_zero(self) -> None:

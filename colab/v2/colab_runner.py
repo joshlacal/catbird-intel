@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -52,6 +53,18 @@ SMOKE_CAP_LIMIT = 3.0
 _BAL_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units")
 _RATE_RE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr")
 _ACTIVE_RE = re.compile(r"Active assignments:\s*([0-9]+)")
+_CAPACITY_ERR_MARKERS = (
+    "service unavailable",
+    "503",
+    "502",
+    "resource exhausted",
+    "resource_exhausted",
+    "no capacity",
+    "cannot currently connect",
+    "quota exceeded",
+    "too many requests",
+    "429",
+)
 
 
 def parse_usage(text: str) -> dict[str, Any]:
@@ -63,6 +76,27 @@ def parse_usage(text: str) -> dict[str, Any]:
         "rate_per_hour": float(rate.group(1)) if rate else None,
         "active_assignments": int(act.group(1)) if act else None,
     }
+
+
+def is_transient_capacity_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _CAPACITY_ERR_MARKERS)
+
+
+def resolve_gpu_candidates(gpu: str | None, gpu_fallback: str | list[str] | None = None) -> list[str]:
+    """Build ordered, deduplicated GPU candidate list from --gpu and/or --gpu-fallback."""
+    ordered: list[str] = []
+    if gpu:
+        ordered.append(gpu.strip())
+    if gpu_fallback:
+        items = gpu_fallback.split(",") if isinstance(gpu_fallback, str) else list(gpu_fallback)
+        for item in items:
+            cleaned = item.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+    if not ordered:
+        ordered = ["L4"]
+    return ordered
 
 
 def validate_launch_args(gpu: str, cap: float, approve_spend: bool) -> float:
@@ -79,6 +113,12 @@ def validate_launch_args(gpu: str, cap: float, approve_spend: bool) -> float:
             "(Red-tier spend gate)"
         )
     return ALLOWED_GPUS[gpu]
+
+
+def validate_gpu_candidates(candidates: list[str], cap: float, approve_spend: bool) -> list[tuple[str, float]]:
+    if not candidates:
+        raise ValueError("At least one GPU candidate is required")
+    return [(cand, validate_launch_args(cand, cap, approve_spend)) for cand in candidates]
 
 
 def chunk_file(src: pathlib.Path, out_dir: pathlib.Path, chunk_size: int = UPLOAD_CHUNK_BYTES) -> list[pathlib.Path]:
@@ -104,29 +144,51 @@ class ColabSessionRunner:
         *,
         colab_bin: str = DEFAULT_COLAB_BIN,
         config_path: str = DEFAULT_CONFIG_PATH,
-        gpu: str = "L4",
+        gpu: str | None = "L4",
+        gpu_fallback: str | list[str] | None = None,
         high_mem: bool = False,
         cap: float = 3.0,
         approve_spend: bool = False,
         execute: bool = False,
         out_dir: pathlib.Path,
         session_prefix: str = "cbv2",
+        retries_per_gpu: int | None = None,
+        retry_delay_s: float = 10.0,
     ) -> None:
-        self.est_rate = validate_launch_args(gpu, cap, approve_spend)
+        self.gpu_candidates = resolve_gpu_candidates(gpu, gpu_fallback)
+        validated = validate_gpu_candidates(self.gpu_candidates, cap, approve_spend)
+        self.gpu, self.est_rate = validated[0]
+        self.auto_high_mem_a100 = bool(gpu_fallback)
+        self.base_high_mem = high_mem
+        self.high_mem = self._high_mem_for_gpu(self.gpu)
         self.colab_bin = colab_bin
         self.config_path = config_path
-        self.gpu = gpu
-        self.high_mem = high_mem
         self.cap = cap
         self.execute = execute
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        self.session_name = f"{session_prefix}-{gpu.lower()}-{ts}"
+        self.session_prefix = session_prefix
+        self.retries_per_gpu = (
+            max(1, int(retries_per_gpu))
+            if retries_per_gpu is not None
+            else (2 if len(self.gpu_candidates) > 1 else 3)
+        )
+        self.retry_delay_s = max(0.0, float(retry_delay_s))
+        self._ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        self.session_name = f"{session_prefix}-{self.gpu.lower()}-{self._ts}"
         self.live = False
         self.log_path = self.out_dir / f"{self.session_name}.driver.log"
 
-    def _run_cli(self, *args: str, timeout: int = 300) -> tuple[int, str]:
+    def _high_mem_for_gpu(self, gpu: str) -> bool:
+        return self.base_high_mem or (self.auto_high_mem_a100 and gpu == "A100")
+
+    def _run_cli(
+        self,
+        *args: str,
+        timeout: int = 300,
+        stream: bool = False,
+        extra_log_path: pathlib.Path | None = None,
+    ) -> tuple[int, str]:
         cmd = [self.colab_bin, "--config", self.config_path, *args]
         rendered = DIO.redact("+ " + shlex.join(cmd))
         print(rendered, flush=True)
@@ -134,18 +196,90 @@ class ColabSessionRunner:
             log.write(rendered + "\n")
         if not self.execute:
             return 0, "[dry-run]"
+        if not stream:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                out = DIO.redact((proc.stdout or "") + (proc.stderr or ""))
+                rc = proc.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                out = DIO.redact(stdout + stderr + f"\n[runner] CLI timeout after {timeout}s")
+                rc = 124
+            with self.log_path.open("a", encoding="utf-8") as log:
+                log.write(out + "\n")
+            return rc, out
+
+        # Live-streaming execution: redact and tee each line immediately to terminal + driver.log (+ exec.log)
+        chunks: list[str] = []
+        timed_out = threading.Event()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            errors="replace",
+            start_new_session=True,
+        )
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            time.sleep(2.0)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+        timer = threading.Timer(float(timeout), _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        extra_fh = extra_log_path.open("a", encoding="utf-8") if extra_log_path is not None else None
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-            out = DIO.redact((proc.stdout or "") + (proc.stderr or ""))
-            rc = proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            out = DIO.redact(stdout + stderr + f"\n[runner] CLI timeout after {timeout}s")
-            rc = 124
-        with self.log_path.open("a", encoding="utf-8") as log:
-            log.write(out + "\n")
-        return rc, out
+            with self.log_path.open("a", encoding="utf-8") as log_fh:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    redacted = DIO.redact(raw_line)
+                    chunks.append(redacted)
+                    sys.stdout.write(redacted)
+                    sys.stdout.flush()
+                    log_fh.write(redacted)
+                    log_fh.flush()
+                    if extra_fh is not None:
+                        extra_fh.write(redacted)
+                        extra_fh.flush()
+            proc.wait()
+            if timed_out.is_set():
+                msg = f"\n[runner] CLI timeout after {timeout}s\n"
+                chunks.append(msg)
+                sys.stdout.write(msg)
+                sys.stdout.flush()
+                with self.log_path.open("a", encoding="utf-8") as log_fh:
+                    log_fh.write(msg)
+                if extra_fh is not None:
+                    extra_fh.write(msg)
+                    extra_fh.flush()
+                rc = 124
+            else:
+                rc = int(proc.returncode or 0)
+        finally:
+            timer.cancel()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if extra_fh is not None:
+                extra_fh.close()
+        return rc, "".join(chunks)
 
     def _upload_one(self, local_path: pathlib.Path, remote_path: str, tmp_dir: pathlib.Path) -> None:
         parts = chunk_file(local_path, tmp_dir)
@@ -202,6 +336,8 @@ class ColabSessionRunner:
         receipt: dict[str, Any] = {
             "session": self.session_name,
             "gpu": self.gpu,
+            "gpu_candidates": list(self.gpu_candidates),
+            "gpu_attempts": [],
             "high_mem": self.high_mem,
             "cap_units": self.cap,
             "config_path": self.config_path,
@@ -228,30 +364,113 @@ class ColabSessionRunner:
             receipt["usage_before"] = parse_usage(u_before)
             receipt["sessions_before"] = s_before.strip()
 
-            new_args = ["new", "-s", self.session_name, "--gpu", self.gpu]
-            if self.high_mem:
-                new_args.append("--high-mem")
-            rc, out = 1, ""
-            for attempt in range(1, 4):
-                rc, out = self._run_cli(*new_args, timeout=600)
-                if rc == 0:
-                    break
-                if ("Service Unavailable" in out or "503" in out or "502" in out) and attempt < 3 and self.execute:
-                    # Verify no orphan assignment landed server-side before retrying
-                    _, chk_s = self._run_cli("sessions", timeout=60)
-                    _, chk_u = self._run_cli("usage", timeout=60)
-                    if (parse_usage(chk_u).get("active_assignments") or 0) > 0:
-                        self.live = True
-                        raise RuntimeError(
-                            f"colab new returned 503 but server reports active assignment; aborting to avoid leak: {chk_s}"
+            if not self.execute and len(self.gpu_candidates) > 1:
+                plan = " -> ".join(
+                    f"{g} (--high-mem)" if self._high_mem_for_gpu(g) else g for g in self.gpu_candidates
+                )
+                print(f"+ [dry-run] gpu fallback order: {plan}", flush=True)
+
+            allocated = False
+            last_rc = 1
+            last_out = ""
+            for cand_idx, cand_gpu in enumerate(self.gpu_candidates):
+                cand_high_mem = self._high_mem_for_gpu(cand_gpu)
+                cand_session = f"{self.session_prefix}-{cand_gpu.lower()}-{self._ts}"
+                self.gpu = cand_gpu
+                self.high_mem = cand_high_mem
+                self.est_rate = ALLOWED_GPUS[cand_gpu]
+                self.session_name = cand_session
+                new_args = ["new", "-s", cand_session, "--gpu", cand_gpu]
+                if cand_high_mem:
+                    new_args.append("--high-mem")
+
+                for attempt in range(1, self.retries_per_gpu + 1):
+                    last_rc, last_out = self._run_cli(*new_args, timeout=600)
+                    if last_rc == 0:
+                        receipt["gpu_attempts"].append(
+                            {
+                                "gpu": cand_gpu,
+                                "high_mem": cand_high_mem,
+                                "session": cand_session,
+                                "attempt": attempt,
+                                "rc": 0,
+                            }
                         )
-                    print(f"[runner] transient 503 on colab new (attempt {attempt}/3); retrying in 10s...", flush=True)
-                    time.sleep(10)
-                    continue
-                break
-            if rc != 0:
-                raise RuntimeError(f"colab new --gpu {self.gpu} failed (rc={rc}): {out[-500:]}")
+                        allocated = True
+                        break
+
+                    # Verify zero orphan assignment landed server-side before any retry or GPU fallback
+                    active_after: int | None = None
+                    if self.execute:
+                        _, chk_s = self._run_cli("sessions", timeout=60)
+                        _, chk_u = self._run_cli("usage", timeout=60)
+                        active_after = parse_usage(chk_u).get("active_assignments")
+                        if active_after != 0:
+                            self.live = True
+                            receipt["gpu_attempts"].append(
+                                {
+                                    "gpu": cand_gpu,
+                                    "high_mem": cand_high_mem,
+                                    "session": cand_session,
+                                    "attempt": attempt,
+                                    "rc": last_rc,
+                                    "active_assignments_after": active_after,
+                                }
+                            )
+                            raise RuntimeError(
+                                f"colab new --gpu {cand_gpu} failed (rc={last_rc}) and server did not confirm "
+                                f"active_assignments=0 (got {active_after!r}); aborting to prevent orphan leak: {chk_s}"
+                            )
+
+                    transient = is_transient_capacity_error(last_out)
+                    receipt["gpu_attempts"].append(
+                        {
+                            "gpu": cand_gpu,
+                            "high_mem": cand_high_mem,
+                            "session": cand_session,
+                            "attempt": attempt,
+                            "rc": last_rc,
+                            "active_assignments_after": active_after,
+                            "transient_capacity": transient,
+                            "error_tail": last_out[-300:],
+                        }
+                    )
+                    if not (transient and self.execute):
+                        break
+                    if attempt < self.retries_per_gpu:
+                        print(
+                            f"[runner] transient capacity error on {cand_gpu} "
+                            f"(attempt {attempt}/{self.retries_per_gpu}, active_assignments=0); "
+                            f"retrying in {self.retry_delay_s:.0f}s...",
+                            flush=True,
+                        )
+                        if self.retry_delay_s > 0:
+                            time.sleep(self.retry_delay_s)
+                        continue
+                    if cand_idx + 1 < len(self.gpu_candidates):
+                        nxt = self.gpu_candidates[cand_idx + 1]
+                        nxt_hm = " (--high-mem)" if self._high_mem_for_gpu(nxt) else ""
+                        print(
+                            f"[runner] {cand_gpu} unavailable after {attempt} attempt(s) "
+                            f"(active_assignments=0); falling back to {nxt}{nxt_hm}...",
+                            flush=True,
+                        )
+                    break
+
+                if allocated:
+                    break
+                if not is_transient_capacity_error(last_out):
+                    break
+
+            if not allocated:
+                raise RuntimeError(
+                    f"colab new failed across candidate GPUs {self.gpu_candidates} "
+                    f"(last gpu={self.gpu}, rc={last_rc}): {last_out[-500:]}"
+                )
             self.live = True
+            receipt["session"] = self.session_name
+            receipt["gpu"] = self.gpu
+            receipt["high_mem"] = self.high_mem
 
             # Capture live burn rate while VM is allocated!
             time.sleep(2 if self.execute else 0)
@@ -300,7 +519,7 @@ class ColabSessionRunner:
 
             # Bound exec timeout strictly by unit cap
             live_rate = receipt["usage_during_alloc"].get("rate_per_hour") or self.est_rate
-            cap_wall_s = int((self.cap / max(live_rate, 0.5)) * 3600 * 0.90)
+            cap_wall_s = int(round((self.cap / max(live_rate, 0.5)) * 3600 * 0.90))
             bounded_timeout = max(60, min(exec_timeout_s, cap_wall_s))
             receipt["bounded_exec_timeout_s"] = bounded_timeout
 
@@ -319,10 +538,19 @@ class ColabSessionRunner:
                 exec_args += ["--env", f"{k}={v}"]
 
             exec_t0 = time.time()
-            rc, exec_out = self._run_cli(*exec_args, timeout=bounded_timeout + 180)
+            exec_log_path = self.out_dir / f"{self.session_name}.exec.log"
+            if exec_log_path.exists():
+                exec_log_path.unlink()
+            rc, exec_out = self._run_cli(
+                *exec_args,
+                timeout=bounded_timeout + 180,
+                stream=True,
+                extra_log_path=exec_log_path,
+            )
             receipt["exec_rc"] = rc
             receipt["exec_seconds"] = round(time.time() - exec_t0, 2)
-            (self.out_dir / f"{self.session_name}.exec.log").write_text(exec_out, encoding="utf-8")
+            if not self.execute:
+                exec_log_path.write_text(exec_out, encoding="utf-8")
 
             # Check live usage again right after compute
             _, u_post_exec = self._run_cli("usage", timeout=60)
@@ -385,8 +613,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--script", required=True, type=pathlib.Path, help="Local Python script to run on Colab VM")
     ap.add_argument("--extra-file", action="append", default=[], type=pathlib.Path, help="Extra module files to upload")
-    ap.add_argument("--gpu", default="L4", help="Explicit GPU name (L4, T4, A100, G4, H100)")
+    ap.add_argument("--gpu", default=None, help="Explicit GPU name (L4, T4, A100, G4, H100; default L4 if --gpu-fallback unset)")
+    ap.add_argument(
+        "--gpu-fallback",
+        default=None,
+        help="Comma-separated GPU fallback order on 503/capacity errors (e.g. G4,H100,A100; auto-adds --high-mem on A100)",
+    )
     ap.add_argument("--high-mem", action="store_true", help="Request high host RAM (e.g. A100-80GB for Qwen4 N-gram table)")
+    ap.add_argument("--retries-per-gpu", type=int, default=None, help="Retries per candidate GPU on transient 503 (default 2 w/ fallback, 3 single)")
     ap.add_argument("--cap", type=float, default=3.0, help="Hard compute-unit spend cap (default 3.0)")
     ap.add_argument("--approve-spend", action="store_true", help="Required if --cap > 3.0")
     ap.add_argument("--execute", action="store_true", help="Actually launch Colab VM (default is print-only dry-run)")
@@ -417,12 +651,14 @@ def main(argv: list[str] | None = None) -> int:
     runner = ColabSessionRunner(
         config_path=args.config,
         gpu=args.gpu,
+        gpu_fallback=args.gpu_fallback,
         high_mem=args.high_mem,
         cap=args.cap,
         approve_spend=args.approve_spend,
         execute=args.execute,
         out_dir=args.out_dir,
         session_prefix=args.session_prefix,
+        retries_per_gpu=args.retries_per_gpu,
     )
     receipt = runner.run_job(
         entry_script=args.script.resolve(),

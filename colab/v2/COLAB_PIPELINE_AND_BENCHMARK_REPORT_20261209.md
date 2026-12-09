@@ -2,9 +2,22 @@
 
 ## 0. Cold-Reader Summary
 
-Catbird has **7,499.99 Google Colab Compute Units** available (`0` active assignments) and terabytes of Bluesky data already stored in Google Drive (free to read from Colab, `$0` GCS egress). We audited the existing Colab training pipelines, solved **non-interactive Google Drive read/write access** without `colab drivemount` (which hangs headless agents), evaluated **Qwen/Qwen4-35B-A3B-FP8** and **thinkingmachines/Inkling-2-Mini** (per Josh's directive replacing old Qwen2.5) alongside Gemini Decision 1 (coordinated with `@gemini-researcher`), and built runnable, safety-gated scripts for the top two offline ML jobs that directly upgrade netcup localized trends & feeds at `$0/mo` ongoing GPU cost.
+Catbird has **7,491.37 Google Colab Compute Units** remaining (`0` active assignments) and terabytes of Bluesky data already stored in Google Drive (free to read from Colab, `$0` GCS egress). We audited the existing Colab training pipelines, solved **non-interactive Google Drive read/write access** without `colab drivemount` (which hangs headless agents), evaluated **Qwen/Qwen4-35B-A3B-FP8** and **thinkingmachines/Inkling-2-Mini** (replacing old Qwen2.5) alongside Gemini Decision 1 (coordinated with `@gemini-researcher`), trained and shipped the **full 3,000,000-post Job B.1 CPU embedder (`eg2_m2v_bsky_256d_int8.onnx`)**, built & live-benchmarked the zero-PyTorch drop-in netcup HTTP sidecar (`ops/eg2_m2v_embed_sidecar.py`), and upgraded `colab/v2/colab_runner.py` with live stdout/stderr streaming and `--gpu-fallback G4,H100,A100` (auto `--high-mem` on A100 + orphan-checked retries).
 
-**Live Colab L4 Smoke Test Results (`cbv2-l4-20261209T152106Z`, executed 2026-12-09 by Josh from host terminal):**
+**Completed Full 3M-Post Job B.1 Production Run (`cbv2-l4-20261209T172024Z`, executed 2026-12-09 on Colab L4):**
+- **Status & Cost**: `exec_rc=0`, `3.41 hr` compute (`12,261.83s` exec, `12,446.79s` total wall), **`8.58` compute units spent** (`7499.95 -> 7491.37`, **`Active assignments: 0`** confirmed!).
+- **Data & Teacher Throughput**: Downloaded `2026-12-08/posts.parquet` (`602.06 MB`) from Drive in `8.05s` (`71.36 MB/s`); embedded **3,000,000 live Bluesky posts** via `google/embeddinggemma-2` at **`267.6 posts/s`** (`batch_size=256`, peak VRAM `8.18 / 22.03 GiB`).
+- **Distilled Student (`eg2_m2v_bsky_256d_int8.onnx`, 2.55M train / 450K val, 65,536 vocab, 25 epochs, `580s` train)**:
+  - Held-out **`val_mean_cosine_vs_eg2 = 0.8261`**, **`val_pairwise_spearman_r = 0.8552`**, **`val_top10_neighbor_recall = 0.251`** (up from `0.6073` Spearman on the 10K smoke!).
+  - **`16.32 MB`** INT8 ONNX (`65.26 MB` FP32; SHA-256 `188ee640ae19bee8be4769c7227533e83cb2bc183ad2da4f402a5d8a489243d1`, PyTorch↔ONNX cos `0.997047`), running **`27,242 posts/s` (1t)** / **`44,265 posts/s` (4t)** on Colab Xeon CPU.
+  - Uploaded to Drive (`job_b_embedder_bundle.tar.gz` `18.18 MB` `file_id=1TaHz-UR-HX7e-fHSnnmLaUXg5_0sFh25`, `eg2_m2v_bsky_256d_int8.onnx` `1tfrQ_kfYwMRV0OC26H64rsLWiQvebdB5`) and unpacked locally at `~/catbird-lake-local/models/eg2-m2v-bsky-256d/`.
+- **Zero-PyTorch Netcup Sidecar (`ops/eg2_m2v_embed_sidecar.py`) Live Benchmark on `sample_bursts.json` (25 real netcup bursts)**:
+  - Strictly zero PyTorch / zero transformers (`numpy` + `onnxruntime` + Rust `tokenizers`); drop-in replacement for `ops/eg2_embed_sidecar.py` on `127.0.0.1:3211` (`/health`, `/embed`, plus `/embed_batch` with quantized and/or float32 vectors).
+  - **`0.50 ms`** HTTP `/embed` (b=1), **`4.25 ms`** HTTP `/embed_batch` (25 bursts w/ float32), **`42,328 posts/s`** in-proc (2t), quantization roundtrip cos **`0.999967`**.
+  - On live `sample_bursts.json` (`post_mean_unit`): `apple_eu_antitrust_2b` dup pair = **`0.6749`** (`0.7598` clean paraphrase) vs 298 non-dup bursts **median `0.0613`**, p95 `0.3891`, p99 `0.5929`. Clean `Sonic 4` paraphrase = **`0.8912`**, while `c248_link_sonic4_trailer` ↔ `c178_anchor_sonic4_trailer` scores `0.0751` on text alone because `c248`'s posts are reaction-only (`youtu.be/lbnbHkpQRPw`) — proving semantic dedup (`cos >= 0.65` into Decision 1) MUST layer on top of deterministic URL/YouTube-ID matching!
+- **Next Action for Josh**: Run **Smoke 2** (`Qwen4-35B-A3B-FP8` teacher + `me5-small`/`mmbert-small` CPU ONNX parity) with the upgraded live-streaming + `--gpu-fallback G4,H100,A100` runner (`--cap 3.0`, §4 below).
+
+**Prior L4 Smoke Test (`cbv2-l4-20261209T152106Z`, 2026-12-09):**
 - **Status**: `exec_rc=0`, `195.52s` remote execution (`256.49s` total wall), **`0.01` compute units spent** (`7500.00 -> 7499.99`, **`Active assignments: 0`** confirmed!).
 - **Live L4 Hardware & Rate**: `NVIDIA L4` (`22.03 GiB` VRAM, CUDA `13.0`, Python `3.13.16`, `52.96 GiB` host RAM, `12` Xeon vCPU), live hourly rate **`2.73 units/hr`** (up +77% from Oct's `1.54/hr`).
 - **Headless Drive I/O (100% live-verified on Colab VM, `$0` GCS egress)**:
@@ -82,54 +95,18 @@ Verified directly against official HuggingFace `config.json`, `model.safetensors
 
 | Job | GPU & Live Rate | Workload | Projected Wall Time | Projected Units | Cap Flag |
 |---|---|---|---|---:|---|
-| **Re-check 1 (Job A ONNX fix + Job B `bs=256`)** | L4 (`2.73/hr`) | 512p `me5-small` + `mmbert-small` CPU ONNX parity + 10Kp EG2 `bs=256` | ~2.5–3.5 min | **~0.10–0.16** | `--cap 3.0` |
-| **Smoke 2 (Modern Teacher G4 gate)** | G4 (`~8.90/hr`) | Drive R/W + 512p `Qwen4-35B-A3B-FP8` (+ optional `Inkling-2-Mini`) | ~10–12 min | **~1.5–1.8** | `--cap 3.0` |
-| **Job B.1 — FULL CPU Post Embedder (`eg2-m2v-bsky-256d`)** | L4 (`2.73/hr`) | **3,000,000 real Dec 8 posts** from Drive (`272 p/s` @ `bs=128` → 3.06h; ~2.3–2.6h @ `bs=256`) + 25ep 65k-vocab distill (~5m) + Drive bundle upload | ~2.4–3.2 hr | **~6.6–8.8 units** | `--approve-spend --cap 12.0` |
+| **Job B.1 — FULL CPU Post Embedder (`eg2-m2v-bsky-256d`)** | L4 (`2.73/hr`) | **DONE (`cbv2-l4-20261209T172024Z`)**: 3.0M Dec 8 posts → `16.32 MB` INT8 ONNX (`0.8552` Spearman, `0.8261` cos, `44.3K p/s` 4t) | `3.46 hr` actual | **`8.58` actual** | completed |
+| **Smoke 2 (Modern Teacher G4/H100/A100 gate)** | `G4,H100,A100` fallback (`--high-mem` auto on A100) | Drive R/W + 512p `Qwen4-35B-A3B-FP8` + `me5-small`/`mmbert-small` CPU ONNX parity (`CBV2_SKIP_JOB_B=1`) | ~8–12 min | **~1.1–2.0** | `--cap 3.0` |
 | **Job A.1 — Teacher (150K multilingual bank)** | G4 (`~8.90/hr`) | `Qwen/Qwen4-35B-A3B-FP8` (3B active, prefix-cached 1-tok logprobs × 5 axes) | ~0.5–1.2 hr | **~6–13 units** | gated on Smoke 2 |
 | **Job A.2 — Student (`me5-small` + `mmBERT-small`)** | L4 (`2.73/hr`) | 150K posts × 3 epochs + per-channel selective-INT8 ONNX export | ~0.5–0.8 hr | **~1.5–2.5 units** | gated on Job A.1 |
 | **Job B.2 — Bi-Weekly `intel-serving-v4` Refresh** | L4 (`2.73/hr`) | 5M fresh active-producer posts from Drive `catbird-intel-hot-export` every 14d | ~3.8–5.1 hr | **~10–14u / 2wk** | recurring |
 
-### Ready-to-Run 1-Line Host-Terminal Commands (Run Outside Sandbox Proxy)
+### Ready-to-Run 1-Line Host-Terminal Command for Smoke 2 (Live Streaming + GPU Fallback, `<= 3.0` Units)
 
 ```bash
-# 1) Fast L4 re-check (~3 min, ~0.12 units, cap 3.0): verifies `use_kernels=False` + CPU-skeleton ONNX
-#    export parity for BOTH `me5-small` & `mmbert-small` AND benchmarks Job B EG2 at `batch_size=256`:
-~/catbird-lake-local/s4-venv/bin/python \
-  /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/colab_runner.py \
-  --script /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/smoke_bench.py \
-  --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_a_health.py \
-  --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_b_embedder.py \
-  --gpu L4 --cap 3.0 --timeout 900 --execute \
-  --env CBV2_TEACHER=skip --env CBV2_TEACHER_N=512 --env CBV2_JOB_B_N=10000 --env CBV2_JOB_B_BS=256 \
-  --config /tmp/colab-swarm-worker.json \
-  --out-dir ~/catbird-lake-local/colab-v2-smoke-l4-r2 \
-  --download /content/catbird_v2/out/smoke_bench_receipt.json:smoke_bench_receipt.json
-
-# 2) FULL Job B.1 Production Run (~2.5-3.2 hr, ~6.8-8.8 units, hard cap 12.0 units):
-#    Streams 3,000,000 live Dec-8 Bluesky posts from Drive -> embeds with EG2 (bs=256) -> distills
-#    65k-vocab ~16.6 MB INT8 ONNX `eg2-m2v-bsky-256d` + `vocab_map.json` + `mu_posts.npy` -> uploads
-#    bundle to Drive `catbird-lake/colab-runs/job-b-embedder-YYYYMMDD/` AND downloads locally!
-~/catbird-lake-local/s4-venv/bin/python \
-  /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/colab_runner.py \
-  --script /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_b_embedder.py \
-  --gpu L4 --cap 12.0 --approve-spend --timeout 14400 --drive-mode oauth_file --execute \
-  --env CBV2_MODE=distill-m2v --env CBV2_JOB_B_DAY=2026-12-08 --env CBV2_JOB_B_LIMIT=3000000 \
-  --env CBV2_JOB_B_VOCAB=65536 --env CBV2_JOB_B_EPOCHS=25 --env CBV2_JOB_B_BS=256 \
-  --config /tmp/colab-swarm-worker.json \
-  --out-dir ~/catbird-lake-local/colab-v2-job-b-3m \
-  --download /content/catbird_v2/out/distill_m2v_receipt.json:distill_m2v_receipt.json \
-  --download /content/catbird_v2/out/job_b_embedder_bundle.tar.gz:job_b_embedder_bundle.tar.gz
-
-# 3) G4 96GB Blackwell Smoke (~10-12 min, ~1.5-1.8 units, cap 3.0): benchmarks Qwen4-35B-A3B-FP8 teacher
-#    (swap CBV2_TEACHER=inkling-2-mini for Inkling-2-Mini NVFP4 challenger):
-~/catbird-lake-local/s4-venv/bin/python \
-  /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/colab_runner.py \
-  --script /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/smoke_bench.py \
-  --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_a_health.py \
-  --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_b_embedder.py \
-  --gpu G4 --cap 3.0 --timeout 1000 --execute \
-  --env CBV2_TEACHER=qwen4-35b-a3b-fp8 --env CBV2_TEACHER_N=512 --env CBV2_JOB_B_N=10000 --env CBV2_JOB_B_BS=256 \
-  --config /tmp/colab-swarm-worker.json \
-  --out-dir ~/catbird-lake-local/colab-v2-smoke-g4 \
-  --download /content/catbird_v2/out/smoke_bench_receipt.json:smoke_bench_receipt.json
+# Smoke 2 (Qwen4-35B-A3B-FP8 + me5-small/mmbert-small ONNX parity, live-streamed output,
+# auto-fallback G4 -> H100 -> A100 --high-mem with orphan checks on 503, hard cap 3.0 units):
+~/catbird-lake-local/s4-venv/bin/python /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/colab_runner.py --script /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/smoke_bench.py --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_a_health.py --extra-file /Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_b_embedder.py --gpu-fallback G4,H100,A100 --cap 3.0 --timeout 1200 --execute --env CBV2_TEACHER=qwen4-35b-a3b-fp8 --env CBV2_TEACHER_N=512 --env CBV2_SKIP_JOB_B=1 --config /tmp/colab-swarm-worker.json --out-dir ~/catbird-lake-local/colab-v2-smoke2-qwen4 --download /content/catbird_v2/out/smoke_bench_receipt.json:smoke_bench_receipt.json
 ```
+
+*(Note: swap `--env CBV2_TEACHER=inkling-2-mini` to benchmark the `thinkingmachines/Inkling-2-Mini` NVFP4 challenger; omit `--execute` for a 0-unit dry-run preview. Local zero-PyTorch sidecar launch command: `~/catbird-lake-local/real-model-smoke-venv/bin/python ops/eg2_m2v_embed_sidecar.py --model-dir ~/catbird-lake-local/models/eg2-m2v-bsky-256d --host 127.0.0.1 --port 3211 --threads 2`.)*

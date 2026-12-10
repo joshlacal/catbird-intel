@@ -247,6 +247,7 @@ type RefreshServingCacheResult = {
 
 let refreshInFlight: Promise<RefreshServingCacheResult> | null = null;
 const viewerTrendCommunitiesCache = new Map<string, { ts: number; communityIds: number[] }>();
+let activeSampleTextsByTrendId = new Map<string, { anchorText?: string; samplePostTexts?: string[] }>();
 
 export async function refreshServingCache(
   options: { skipRemoteNamer?: boolean } = {},
@@ -446,6 +447,7 @@ async function refreshServingCacheInner(
         sampleTextsByTrendId,
       });
       nextClusterTrends = loadedTrends;
+      activeSampleTextsByTrendId = sampleTextsByTrendId;
     }
   } catch {
     // Cluster trends tables may not yet be applied on older deployments; keep existing engine.
@@ -2447,8 +2449,8 @@ export function createApiHandler(options: {
           } else if (safeDid && safeVersion) {
             const polFilter = excludePolitical ? "AND coalesce(m.is_political, 0) = 0" : "";
             const rows = await query(
-              `SELECT k.community AS community ` +
-              `FROM catbird.known_for FINAL AS k ` +
+              `SELECT k.community AS cid ` +
+              `FROM catbird.known_for AS k FINAL ` +
               `INNER JOIN (SELECT subject FROM catbird.follows FINAL WHERE did = '${safeDid}' AND is_deleted = 0) AS f ON k.did = f.subject ` +
               `LEFT JOIN (SELECT community, is_junk, is_adult, is_political FROM catbird.community_meta FINAL) AS m ON k.community = m.community ` +
               `WHERE k.version = '${safeVersion}' ` +
@@ -2458,7 +2460,7 @@ export function createApiHandler(options: {
               `GROUP BY k.community ORDER BY sum(k.score) DESC LIMIT 15`,
             );
             for (const row of rows ?? []) {
-              const cid = numberValue(row, "community", "communityId", "community_id");
+              const cid = numberValue(row, "cid", "community", "communityId", "community_id");
               if (cid !== undefined && Number.isFinite(cid) && !viewerCids.includes(Math.trunc(cid))) {
                 viewerCids.push(Math.trunc(cid));
               }
@@ -2471,6 +2473,17 @@ export function createApiHandler(options: {
           if (viewerCids.length > 0) {
             effectiveCommunityIds = viewerCids;
             personalizedForViewer = true;
+          }
+        }
+        if (effectiveCommunityIds && activeTrendsNamer?.isActive && clusterTrends === activeClusterTrends) {
+          try {
+            await clusterTrends.enrichCommunitiesOnDemand(
+              effectiveCommunityIds,
+              activeTrendsNamer,
+              activeSampleTextsByTrendId,
+            );
+          } catch {
+            // Never fail serving if on-demand naming hits a transient error.
           }
         }
         const queryOpts = {

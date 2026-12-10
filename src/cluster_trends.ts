@@ -974,27 +974,156 @@ export class ClusterTrendsEngine {
     for (const row of allCommunityRows) {
       const entry = namerResult.entries.get(row.trend_id);
       if (!entry) continue;
-      if (!entry.gatePass) {
-        this.rejectedTrendIds.add(row.trend_id);
-        continue;
-      }
-      this.rejectedTrendIds.delete(row.trend_id);
-      if (entry.displayName) row.display_label = entry.displayName;
-      if (entry.description) row.summary = entry.description;
-      row.category = entry.category;
-      const mg = groupKeyByBurstId.get(row.trend_id);
-      if (mg) row.merge_group_key = mg;
-
-      const indexed = this.byTrendId.get(row.trend_id);
-      if (indexed) {
-        if (entry.displayName) indexed.label = entry.displayName;
-        if (entry.description) indexed.summary = entry.description;
-        indexed.category = entry.category;
-        if (mg) indexed.mergeGroupKey = mg;
-      }
+      this.applyNamerEntry(row, entry, groupKeyByBurstId.get(row.trend_id));
+    }
+    for (const srow of allSceneRows) {
+      const cached = options.namer.getCachedEntry(computeDedupKey(srow));
+      if (!cached) continue;
+      this.applyNamerEntry(srow, cached);
     }
 
     return { embeddedCount, namerResult };
+  }
+
+  private applyNamerEntry(
+    row: ClusterTrendCandidateRow | SceneTrendCandidateRow,
+    entry: { gatePass: boolean; displayName: string; description: string; category?: TrendCategory },
+    mergeGroupKey?: string,
+  ): void {
+    if (!entry.gatePass) {
+      this.rejectedTrendIds.add(row.trend_id);
+      return;
+    }
+    this.rejectedTrendIds.delete(row.trend_id);
+    if (entry.displayName) row.display_label = entry.displayName;
+    if (entry.description) row.summary = entry.description;
+    row.category = entry.category;
+    if (mergeGroupKey) row.merge_group_key = mergeGroupKey;
+
+    const indexed = this.byTrendId.get(row.trend_id);
+    if (indexed) {
+      if (entry.displayName) indexed.label = entry.displayName;
+      if (entry.description) indexed.summary = entry.description;
+      indexed.category = entry.category;
+      if (mergeGroupKey) indexed.mergeGroupKey = mergeGroupKey;
+    }
+  }
+
+  /**
+   * Lazily gate & name any uncached candidate bursts across the requested communities
+   * (and their scene_slug rollups) on demand, bounded to <= 24 candidates per request.
+   */
+  async enrichCommunitiesOnDemand(
+    communityIds: readonly number[],
+    namer: ClusterTrendsNamer,
+    sampleTextsByTrendId?: ReadonlyMap<string, { anchorText?: string; samplePostTexts?: string[] }>,
+  ): Promise<void> {
+    if (!namer.isActive || communityIds.length === 0) return;
+    const uncachedInputs: TrendNamerInput[] = [];
+    const targetRows: (ClusterTrendCandidateRow | SceneTrendCandidateRow)[] = [];
+    const seenIds = new Set<string>();
+    const scenesToCheck = new Set<string>();
+
+    for (const cid of communityIds) {
+      const meta = this.metaByCommunity.get(cid);
+      if (meta?.sceneSlug) scenesToCheck.add(meta.sceneSlug);
+      const rows = (this.byCommunity.get(cid) ?? []).slice(0, 6);
+      for (const row of rows) {
+        if (seenIds.has(row.trend_id)) continue;
+        seenIds.add(row.trend_id);
+        const dkey = computeDedupKey(row);
+        const cached = namer.getCachedEntry(dkey);
+        if (cached) {
+          this.applyNamerEntry(row, cached);
+          continue;
+        }
+        targetRows.push(row);
+        if (uncachedInputs.length < 24) {
+          const extra = sampleTextsByTrendId?.get(row.trend_id);
+          uncachedInputs.push({
+            burstId: row.trend_id,
+            dedupKey: dkey,
+            communityId: row.community,
+            communityLabel: row.community_label,
+            sceneSlug: row.scene_slug || undefined,
+            isPoliticalCommunity: row.is_political_comm === 1,
+            channel: row.channel,
+            signalKey: row.signal_key,
+            displayLabel: row.display_label,
+            summary: row.summary,
+            evidenceFingerprint: row.evidence_fingerprint,
+            authors6h: row.authors_6h,
+            posts6h: row.posts_6h,
+            lift: row.lift,
+            burstZ: row.burst_z,
+            globalReplies: row.global_replies,
+            globalQuotes: row.global_quotes,
+            dunkRatio: row.dunk_ratio,
+            anchorUri: row.anchor_uri || undefined,
+            anchorText: extra?.anchorText,
+            postUris: row.post_uris,
+            samplePostTexts: extra?.samplePostTexts,
+            embedding: row.embedding ?? null,
+          });
+        }
+      }
+    }
+
+    for (const slug of scenesToCheck) {
+      const srows = (this.byScene.get(slug) ?? []).slice(0, 5);
+      for (const srow of srows) {
+        if (seenIds.has(srow.trend_id)) continue;
+        seenIds.add(srow.trend_id);
+        const dkey = computeDedupKey(srow);
+        const cached = namer.getCachedEntry(dkey);
+        if (cached) {
+          this.applyNamerEntry(srow, cached);
+          continue;
+        }
+        targetRows.push(srow);
+        if (uncachedInputs.length < 24) {
+          const extra = sampleTextsByTrendId?.get(srow.trend_id);
+          const primaryCid = srow.source_communities[0] ?? 0;
+          uncachedInputs.push({
+            burstId: srow.trend_id,
+            dedupKey: dkey,
+            communityId: primaryCid,
+            communityLabel: this.metaByCommunity.get(primaryCid)?.label ?? srow.scene_slug,
+            sceneSlug: srow.scene_slug,
+            isPoliticalCommunity: false,
+            channel: srow.channel,
+            signalKey: srow.signal_key,
+            displayLabel: srow.display_label,
+            summary: srow.summary,
+            evidenceFingerprint: srow.evidence_fingerprint,
+            authors6h: srow.authors_6h,
+            posts6h: srow.posts_6h,
+            lift: srow.lift,
+            burstZ: srow.burst_z,
+            globalReplies: srow.global_replies,
+            globalQuotes: srow.global_quotes,
+            dunkRatio: srow.dunk_ratio,
+            anchorUri: srow.anchor_uri || undefined,
+            anchorText: extra?.anchorText,
+            postUris: srow.post_uris,
+            samplePostTexts: extra?.samplePostTexts,
+            embedding: srow.embedding ?? null,
+          });
+        }
+      }
+    }
+
+    if (uncachedInputs.length === 0) return;
+    const namerResult = await namer.processBursts(uncachedInputs);
+    const groupKeyByBurstId = new Map<string, string>();
+    for (const group of namerResult.mergeGroups) {
+      const groupKey = `merge:${[...group].sort().join("+")}`;
+      for (const id of group) groupKeyByBurstId.set(id, groupKey);
+    }
+    for (const row of targetRows) {
+      const entry = namerResult.entries.get(row.trend_id) ?? namer.getCachedEntry(computeDedupKey(row));
+      if (entry) this.applyNamerEntry(row, entry, groupKeyByBurstId.get(row.trend_id));
+    }
   }
 
   getClusterTrends(options: ClusterTrendsQueryOptions): ClusterTrendsResponse {

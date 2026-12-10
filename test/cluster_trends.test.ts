@@ -778,7 +778,7 @@ describe("ClusterTrendsEngine: intra-merge, cross-cluster dedup, sparse scene ro
     expect(res.status).toBe(200);
     expect(capturedSql).toHaveLength(1);
     expect(capturedSql[0]).toContain("catbird.follows FINAL");
-    expect(capturedSql[0]).toContain("catbird.known_for FINAL");
+    expect(capturedSql[0]).toContain("catbird.known_for AS k FINAL");
     expect(capturedSql[0]).toContain(VIEWER_DID);
     expect(res.body.trends.map((t: any) => t.trendId)).toEqual(["c105_css_wrapped"]);
   });

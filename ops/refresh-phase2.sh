@@ -264,129 +264,12 @@ WHERE rnk <= 50;
 "
 done
 
-# Step 4c runs once per slice of the post ids; see the comment there.
-VOTE_PASSES="${REFRESH_VOTE_PASSES:-8}"
-if ! [[ "$VOTE_PASSES" =~ ^[1-9][0-9]*$ ]]; then
-  echo "REFRESH_VOTE_PASSES must be a positive whole number" >&2
-  exit 1
-fi
-VOTE_PASSES_SQL=""
-for (( k = 0; k < VOTE_PASSES; k++ )); do
-  VOTE_PASSES_SQL+="INSERT INTO catbird.item_communities__votes (post_id, community, w)
-SELECT
-  g.post_id AS post_id,
-  ii.community AS community,
-  sum(g.ew * ii.score) AS w
-FROM catbird.item_communities__eng g
-INNER JOIN (
-  SELECT did, community, score FROM catbird.interested_in__stage WHERE rank < 10
-) ii ON g.engager_did = ii.did
-WHERE g.post_id % ${VOTE_PASSES} = ${k}
-GROUP BY post_id, community;
-
-"
-done
-
-ch --multiquery <<SQL
--- 0. Materialize KnownFor (rank < 3) once on disk so all steps avoid repeated FINAL merges over 3.2M rows.
-CREATE TABLE catbird.refresh_phase2__kf
-ENGINE = MergeTree ORDER BY (did, rank) AS
-SELECT did, community, scene_id, score, rank, hide_from_recs
-FROM catbird.known_for FINAL
-WHERE version = '$VERSION' AND rank < 3;
-
--- 1. Refresh InterestedIn (follows weight 2.0 + likes 1.0 + reposts 2.0 -> KnownFor, social_proof >= 2, top 50)
-${II_PASSES_SQL}
-
--- 2. Refresh Producer Influence + Posting-Mode Mix + Account Role
-INSERT INTO catbird.producer_influence__stage
-  (did, community, influence, engagers, followers_est, role, original_share, reply_share, repost_share, quote_share, political_share, updated_at)
-WITH
-  kf AS (
-    SELECT did, community, score
-    FROM catbird.known_for FINAL
-    WHERE version = '$VERSION' AND rank = 0
-  ),
-  foll AS (
-    SELECT community, top_dids, top_followers
-    FROM catbird.communities FINAL
-    WHERE version = '$VERSION'
-  ),
-  foll_map AS (
-    SELECT
-      arrayJoin(arrayZip(top_dids, top_followers)) AS pair,
-      pair.1 AS did,
-      toUInt32(least(pair.2, 100000000)) AS followers_est
-    FROM foll
-  ),
-  post_modes AS (
-    SELECT
-      did,
-      count() AS n_posts,
-      countIf(reply_parent = '' AND quote_uri = '') AS n_orig,
-      countIf(reply_parent != '') AS n_reply,
-      countIf(quote_uri != '') AS n_quote,
-      countIf(
-        politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX')
-      ) AS n_pol
-    FROM catbird.posts
-    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
-      AND did IN (SELECT did FROM kf)
-    GROUP BY did
-  ),
-  repost_counts AS (
-    SELECT did, countIf(kind = 'repost') AS n_reposts
-    FROM catbird.engagements
-    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
-      AND did IN (SELECT did FROM kf)
-    GROUP BY did
-  ),
-  eng_pairs AS (
-    -- One row per (producer, engager): exact, and this GROUP BY can spill to disk.
-    SELECT
-      subject_did AS producer_did,
-      did AS engager_did,
-      sum(multiIf(kind = 'repost', 2.0, 1.0)) AS w
-    FROM catbird.engagements
-    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
-      AND subject_did IN (SELECT did FROM kf)
-    GROUP BY producer_did, engager_did
-  ),
-  eng_inf AS (
-    SELECT
-      p.producer_did AS did,
-      k.community AS community,
-      count() AS engagers,
-      sum(p.w * k.score) AS raw_eng
-    FROM eng_pairs p
-    INNER JOIN kf k ON p.producer_did = k.did
-    GROUP BY did, community
-  )
-SELECT
-  k.did AS did,
-  k.community AS community,
-  toFloat32(k.score * log1p(coalesce(ei.raw_eng, 0) + coalesce(fm.followers_est, 50) * 0.1)) AS influence,
-  toUInt32(coalesce(ei.engagers, 0)) AS engagers,
-  toUInt32(coalesce(fm.followers_est, 50)) AS followers_est,
-  multiIf(
-    (coalesce(rc.n_reposts, 0) + coalesce(pm.n_quote, 0)) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1) >= 0.50, 'curator',
-    coalesce(pm.n_reply, 0) / greatest(coalesce(pm.n_posts, 0), 1) >= 0.45, 'conversational',
-    'creator'
-  ) AS role,
-  toFloat32(coalesce(pm.n_orig, 1) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS original_share,
-  toFloat32(coalesce(pm.n_reply, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS reply_share,
-  toFloat32(coalesce(rc.n_reposts, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS repost_share,
-  toFloat32(coalesce(pm.n_quote, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS quote_share,
-  toFloat32(coalesce(pm.n_pol, 0) / greatest(coalesce(pm.n_posts, 1), 1)) AS political_share,
-  now() AS updated_at
-FROM kf k
-LEFT JOIN eng_inf ei ON k.did = ei.did AND k.community = ei.community
-LEFT JOIN (SELECT did, max(followers_est) AS followers_est FROM foll_map GROUP BY did) fm ON k.did = fm.did
-LEFT JOIN post_modes pm ON k.did = pm.did
-LEFT JOIN repost_counts rc ON k.did = rc.did;
-
--- 3. Refresh Phase 3 Author Mode Mix & "Follow originals only" eligibility
-INSERT INTO catbird.author_mode_mix__stage
+# Step 3 runs in 4 hash-sliced passes over rank=0 producers (~510K producers/pass on cand5-full-matched)
+# so 6 simultaneous LEFT JOINs stay under ~600 MiB RAM.
+AM_PASSES="${REFRESH_AM_PASSES:-4}"
+AM_PASSES_SQL=""
+for (( k = 0; k < AM_PASSES; k++ )); do
+  AM_PASSES_SQL+="INSERT INTO catbird.author_mode_mix__stage
   (did, handle, community, followers_est, total_events_14d, orig_posts, reply_posts, quote_posts, reposts,
    orig_political_share, reply_political_share, quote_political_share, repost_political_share, overall_political_share,
    orig_heat_mean, overall_heat_mean, follow_originals_only_eligible, recommend_mode, role, active_days_14d,
@@ -395,23 +278,24 @@ WITH
   kf AS (
     SELECT did, community, score
     FROM catbird.refresh_phase2__kf
-    WHERE rank = 0
+    WHERE rank = 0 AND cityHash64(did) % ${AM_PASSES} = ${k}
   ),
   pi AS (
     SELECT did, max(followers_est) AS followers_est, any(role) AS role
     FROM catbird.producer_influence__stage
+    WHERE cityHash64(did) % ${AM_PASSES} = ${k}
     GROUP BY did
   ),
   ident AS (
     SELECT did, argMax(handle, seq) AS handle
     FROM catbird.identities
-    WHERE did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
+    WHERE did IN (SELECT did FROM kf)
     GROUP BY did
   ),
   prof_labels AS (
     SELECT did, max(has(self_labels, '!no-unauthenticated')) AS no_unauth
     FROM catbird.profiles
-    WHERE is_deleted = 0 AND did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
+    WHERE is_deleted = 0 AND did IN (SELECT did FROM kf)
     GROUP BY did
   ),
   vis AS (
@@ -422,8 +306,8 @@ WITH
       WHERE is_deleted = 0
       UNION ALL
       SELECT did, toUInt8(hide_from_recs) AS hide_algo
-      FROM catbird.known_for FINAL
-      WHERE version = '$VERSION' AND hide_from_recs = 1
+      FROM catbird.refresh_phase2__kf
+      WHERE hide_from_recs = 1 AND cityHash64(did) % ${AM_PASSES} = ${k}
     )
     GROUP BY did
   ),
@@ -433,11 +317,11 @@ WITH
       countIf(reply_parent = '' AND quote_uri = '') AS orig_posts,
       countIf(reply_parent != '') AS reply_posts,
       countIf(quote_uri != '') AS quote_posts,
-      countIf(reply_parent = '' AND quote_uri = '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX'))) AS orig_pol,
-      countIf(reply_parent != '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX'))) AS reply_pol,
-      countIf(quote_uri != '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX'))) AS quote_pol,
-      avgIf(greatest(heat, multiIf(match(lowerUTF8(text), '$HEAT_REGEX'), 0.75, 0.05)), reply_parent = '' AND quote_uri = '') AS orig_heat,
-      avg(greatest(heat, multiIf(match(lowerUTF8(text), '$HEAT_REGEX'), 0.75, 0.05))) AS all_heat,
+      countIf(reply_parent = '' AND quote_uri = '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '${POL_REGEX}'))) AS orig_pol,
+      countIf(reply_parent != '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '${POL_REGEX}'))) AS reply_pol,
+      countIf(quote_uri != '' AND (politicalness >= 0.45 OR match(lowerUTF8(text), '${POL_REGEX}'))) AS quote_pol,
+      avgIf(greatest(heat, multiIf(match(lowerUTF8(text), '${HEAT_REGEX}'), 0.75, 0.05)), reply_parent = '' AND quote_uri = '') AS orig_heat,
+      avg(greatest(heat, multiIf(match(lowerUTF8(text), '${HEAT_REGEX}'), 0.75, 0.05))) AS all_heat,
       uniqExact(toDate(indexed_at)) AS active_days
     FROM catbird.posts
     WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
@@ -454,10 +338,9 @@ WITH
       SELECT
         did,
         rkey,
-        max(politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX')) AS is_pol
+        max(politicalness >= 0.45 OR match(lowerUTF8(text), '${POL_REGEX}')) AS is_pol
       FROM catbird.posts
       WHERE is_deleted = 0
-        -- Only posts a known-for producer reposted in the window can match the join below.
         AND (did, rkey) IN (
           SELECT subject_did, subject_rkey
           FROM catbird.engagements
@@ -525,6 +408,125 @@ LEFT JOIN prof_labels pl ON k.did = pl.did
 LEFT JOIN vis v ON k.did = v.did
 LEFT JOIN post_breakdown pb ON k.did = pb.did
 LEFT JOIN repost_breakdown rb ON k.did = rb.did;
+
+"
+done
+
+# Step 4c runs once per slice of the post ids; see the comment there.
+VOTE_PASSES="${REFRESH_VOTE_PASSES:-8}"
+if ! [[ "$VOTE_PASSES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "REFRESH_VOTE_PASSES must be a positive whole number" >&2
+  exit 1
+fi
+VOTE_PASSES_SQL=""
+for (( k = 0; k < VOTE_PASSES; k++ )); do
+  VOTE_PASSES_SQL+="INSERT INTO catbird.item_communities__votes (post_id, community, w)
+SELECT
+  g.post_id AS post_id,
+  ii.community AS community,
+  sum(g.ew * ii.score) AS w
+FROM catbird.item_communities__eng g
+INNER JOIN (
+  SELECT did, community, score FROM catbird.interested_in__stage WHERE rank < 10
+) ii ON g.engager_did = ii.did
+WHERE g.post_id % ${VOTE_PASSES} = ${k}
+GROUP BY post_id, community;
+
+"
+done
+
+ch --multiquery <<SQL
+-- 0. Materialize KnownFor (rank < 3) once on disk so all steps avoid repeated FINAL merges over 3.2M rows.
+CREATE TABLE catbird.refresh_phase2__kf
+ENGINE = MergeTree ORDER BY (did, rank) AS
+SELECT did, community, scene_id, score, rank, hide_from_recs
+FROM catbird.known_for FINAL
+WHERE version = '$VERSION' AND rank < 3;
+
+-- 1. Refresh InterestedIn (follows weight 2.0 + likes 1.0 + reposts 2.0 -> KnownFor, social_proof >= 2, top 50)
+${II_PASSES_SQL}
+
+-- 2. Refresh Producer Influence + Posting-Mode Mix + Account Role
+INSERT INTO catbird.producer_influence__stage
+  (did, community, influence, engagers, followers_est, role, original_share, reply_share, repost_share, quote_share, political_share, updated_at)
+WITH
+  kf AS (
+    SELECT did, community, score
+    FROM catbird.refresh_phase2__kf
+    WHERE rank = 0
+  ),
+  foll AS (
+    SELECT community, top_dids, top_followers
+    FROM catbird.communities FINAL
+    WHERE version = '$VERSION'
+  ),
+  foll_map AS (
+    SELECT
+      arrayJoin(arrayZip(top_dids, top_followers)) AS pair,
+      pair.1 AS did,
+      toUInt32(least(pair.2, 100000000)) AS followers_est
+    FROM foll
+  ),
+  post_modes AS (
+    SELECT
+      did,
+      count() AS n_posts,
+      countIf(reply_parent = '' AND quote_uri = '') AS n_orig,
+      countIf(reply_parent != '') AS n_reply,
+      countIf(quote_uri != '') AS n_quote,
+      countIf(
+        politicalness >= 0.45 OR match(lowerUTF8(text), '$POL_REGEX')
+      ) AS n_pol
+    FROM catbird.posts
+    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
+      AND did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
+    GROUP BY did
+  ),
+  repost_counts AS (
+    SELECT did, countIf(kind = 'repost') AS n_reposts
+    FROM catbird.engagements
+    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
+      AND did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
+    GROUP BY did
+  ),
+  eng_by_producer AS (
+    -- Because kf filters rank = 0 (one primary community & score per producer),
+    -- sum_{engager}(w * score) == score * sum(w), collapsing 120M (producer, engager)
+    -- pairs down to 2.05M producer rows (<300 MiB RAM vs >3.26 GiB).
+    SELECT
+      subject_did AS did,
+      uniq(did) AS engagers,
+      sum(multiIf(kind = 'repost', 2.0, 1.0)) AS total_w
+    FROM catbird.engagements
+    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 14 DAY
+      AND subject_did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
+    GROUP BY did
+  )
+SELECT
+  k.did AS did,
+  k.community AS community,
+  toFloat32(k.score * log1p(coalesce(ei.total_w * k.score, 0) + coalesce(fm.followers_est, 50) * 0.1)) AS influence,
+  toUInt32(coalesce(ei.engagers, 0)) AS engagers,
+  toUInt32(coalesce(fm.followers_est, 50)) AS followers_est,
+  multiIf(
+    (coalesce(rc.n_reposts, 0) + coalesce(pm.n_quote, 0)) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1) >= 0.50, 'curator',
+    coalesce(pm.n_reply, 0) / greatest(coalesce(pm.n_posts, 0), 1) >= 0.45, 'conversational',
+    'creator'
+  ) AS role,
+  toFloat32(coalesce(pm.n_orig, 1) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS original_share,
+  toFloat32(coalesce(pm.n_reply, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS reply_share,
+  toFloat32(coalesce(rc.n_reposts, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS repost_share,
+  toFloat32(coalesce(pm.n_quote, 0) / greatest(coalesce(pm.n_posts, 0) + coalesce(rc.n_reposts, 0), 1)) AS quote_share,
+  toFloat32(coalesce(pm.n_pol, 0) / greatest(coalesce(pm.n_posts, 1), 1)) AS political_share,
+  now() AS updated_at
+FROM kf k
+LEFT JOIN eng_by_producer ei ON k.did = ei.did
+LEFT JOIN (SELECT did, max(followers_est) AS followers_est FROM foll_map GROUP BY did) fm ON k.did = fm.did
+LEFT JOIN post_modes pm ON k.did = pm.did
+LEFT JOIN repost_counts rc ON k.did = rc.did;
+
+-- 3. Refresh Phase 3 Author Mode Mix & "Follow originals only" eligibility
+${AM_PASSES_SQL}
 
 -- 4. Refresh Item -> Communities (t=0 KnownFor prior + 8h half-life time-decayed engager InterestedIn)
 -- Same votes and weights as before, in bounded statements. The old single statement
@@ -763,6 +765,36 @@ LEFT JOIN prof_no_unauth pnu ON t.did = pnu.did;
 INSERT INTO catbird.community_directory__stage
   (community, kind, role, rank, uri_or_did, handle_or_name, description, influence, adoption_count, hub_concentration, original_share, political_share, has_no_unauth_label, updated_at)
 WITH
+  kf_conc AS (
+    SELECT did, max(score) AS max_comm_score, count() AS comm_count
+    FROM catbird.known_for FINAL
+    WHERE version = '$VERSION'
+    GROUP BY did
+  ),
+  top_pi AS (
+    SELECT *
+    FROM (
+      SELECT
+        pi.community AS community,
+        pi.role AS role,
+        pi.did AS did,
+        pi.influence AS influence,
+        pi.followers_est + pi.engagers AS adoption_count,
+        coalesce(kc.max_comm_score, 0.5) AS hub_concentration,
+        pi.original_share AS original_share,
+        pi.political_share AS political_share,
+        row_number() OVER (PARTITION BY pi.community, pi.role ORDER BY pi.influence DESC) AS rnk
+      FROM catbird.producer_influence__stage pi
+      LEFT JOIN kf_conc kc ON pi.did = kc.did
+      WHERE pi.followers_est >= 20
+        AND pi.followers_est <= 250000
+        AND coalesce(kc.max_comm_score, 0.5) >= 0.25
+        AND pi.did NOT IN (SELECT did FROM catbird.visibility WHERE is_deleted = 0 AND hide_from_algorithmic = 1)
+        AND pi.did NOT IN (SELECT did FROM catbird.refresh_phase2__kf WHERE hide_from_recs = 1)
+        AND pi.did NOT IN (SELECT did FROM catbird.account_status WHERE active = 0)
+    )
+    WHERE rnk <= 25
+  ),
   prof AS (
     SELECT
       did,
@@ -770,62 +802,33 @@ WITH
       argMax(description, rev) AS description,
       max(has(self_labels, '!no-unauthenticated')) AS no_unauth
     FROM catbird.profiles
-    WHERE is_deleted = 0
+    WHERE is_deleted = 0 AND did IN (SELECT did FROM top_pi)
     GROUP BY did
   ),
   ident AS (
     SELECT did, argMax(handle, seq) AS handle
     FROM catbird.identities
+    WHERE did IN (SELECT did FROM top_pi)
     GROUP BY did
-  ),
-  kf_conc AS (
-    SELECT did, max(score) AS max_comm_score, count() AS comm_count
-    FROM catbird.known_for FINAL
-    WHERE version = '$VERSION'
-    GROUP BY did
-  ),
-  acct_candidates AS (
-    SELECT
-      pi.community AS community,
-      pi.role AS role,
-      pi.did AS uri_or_did,
-      coalesce(nullIf(id.handle, ''), nullIf(pr.display_name, ''), pi.did) AS handle_or_name,
-      substringUTF8(coalesce(pr.description, ''), 1, 240) AS description,
-      pi.influence AS influence,
-      pi.followers_est + pi.engagers AS adoption_count,
-      coalesce(kc.max_comm_score, 0.5) AS hub_concentration,
-      pi.original_share AS original_share,
-      pi.political_share AS political_share,
-      toUInt8(coalesce(pr.no_unauth, 0)) AS has_no_unauth_label,
-      row_number() OVER (PARTITION BY pi.community, pi.role ORDER BY pi.influence DESC) AS rnk
-    FROM catbird.producer_influence__stage pi
-    LEFT JOIN prof pr ON pi.did = pr.did
-    LEFT JOIN ident id ON pi.did = id.did
-    LEFT JOIN kf_conc kc ON pi.did = kc.did
-    WHERE pi.followers_est >= 20
-      AND pi.followers_est <= 250000
-      AND coalesce(kc.max_comm_score, 0.5) >= 0.25
-      AND pi.did NOT IN (SELECT did FROM catbird.visibility WHERE is_deleted = 0 AND hide_from_algorithmic = 1)
-      AND pi.did NOT IN (SELECT did FROM catbird.known_for FINAL WHERE version = '$VERSION' AND hide_from_recs = 1)
-      AND pi.did NOT IN (SELECT did FROM catbird.account_status WHERE active = 0)
   )
 SELECT
-  community,
+  tp.community,
   'account' AS kind,
-  role,
-  toUInt16(rnk) AS rank,
-  uri_or_did,
-  handle_or_name,
-  description,
-  influence,
-  adoption_count,
-  hub_concentration,
-  original_share,
-  political_share,
-  has_no_unauth_label,
+  tp.role,
+  toUInt16(tp.rnk) AS rank,
+  tp.did AS uri_or_did,
+  coalesce(nullIf(id.handle, ''), nullIf(pr.display_name, ''), tp.did) AS handle_or_name,
+  substringUTF8(coalesce(pr.description, ''), 1, 240) AS description,
+  tp.influence,
+  tp.adoption_count,
+  tp.hub_concentration,
+  tp.original_share,
+  tp.political_share,
+  toUInt8(coalesce(pr.no_unauth, 0)) AS has_no_unauth_label,
   now() AS updated_at
-FROM acct_candidates
-WHERE rnk <= 25;
+FROM top_pi tp
+LEFT JOIN prof pr ON tp.did = pr.did
+LEFT JOIN ident id ON tp.did = id.did;
 
 -- 6b. Add custom feeds & starter packs per community (created by KnownFor producers or matching community keywords)
 INSERT INTO catbird.community_directory__stage

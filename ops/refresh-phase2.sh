@@ -60,8 +60,8 @@ HEAT_REGEX='\\b(idiot|idiots|moron|morons|scumbag|disgusting|pathetic|coward|cow
 TABLES=(interested_in producer_influence author_mode_mix item_communities community_items community_directory)
 TABLES_SQL="$(printf "'%s'," "${TABLES[@]}")"
 TABLES_SQL="${TABLES_SQL%,}"
-# Scratch tables of steps 4 and 5; they exist only while a run is in flight.
-HELPERS=(item_communities__posts item_communities__eng item_communities__votes community_items__cand community_items__top)
+# Scratch tables of steps 1, 4 and 5; they exist only while a run is in flight.
+HELPERS=(refresh_phase2__kf item_communities__posts item_communities__eng item_communities__votes community_items__cand community_items__top)
 # Publish journal recording pre-exchange table UUIDs so interrupted publishes can be
 # recovered without startup cleanup dropping already-exchanged __stage tables.
 PUBLISH_JOURNAL="refresh_phase2__publish_journal"
@@ -80,6 +80,8 @@ CH=(clickhouse-client
   --max_memory_usage="${REFRESH_MAX_MEMORY_BYTES:-3500000000}"
   --max_bytes_before_external_group_by="${REFRESH_SPILL_BYTES:-1000000000}"
   --max_bytes_before_external_sort="${REFRESH_SPILL_BYTES:-1000000000}"
+  --join_algorithm=grace_hash,partial_merge,hash
+  --grace_hash_join_initial_buckets=4
   --max_threads="${REFRESH_MAX_THREADS:-4}"
   --log_comment="$RUN_ID")
 ch() { "${CH[@]}" "$@"; }
@@ -204,46 +206,25 @@ for t in "${TABLES[@]}"; do
   ch -q "CREATE TABLE catbird.${t}__stage AS catbird.${t}"
 done
 
-# Step 4c runs once per slice of the post ids; see the comment there.
-VOTE_PASSES="${REFRESH_VOTE_PASSES:-8}"
-if ! [[ "$VOTE_PASSES" =~ ^[1-9][0-9]*$ ]]; then
-  echo "REFRESH_VOTE_PASSES must be a positive whole number" >&2
+# Step 1 runs in hash-sliced passes over user DIDs so cand5-full-matched (3.18M known_for rows)
+# stays well within ClickHouse's 3.5 GB per-query memory ceiling.
+II_PASSES="${REFRESH_II_PASSES:-8}"
+if ! [[ "$II_PASSES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "REFRESH_II_PASSES must be a positive whole number" >&2
   exit 1
 fi
-VOTE_PASSES_SQL=""
-for (( k = 0; k < VOTE_PASSES; k++ )); do
-  VOTE_PASSES_SQL+="INSERT INTO catbird.item_communities__votes (post_id, community, w)
-SELECT
-  g.post_id AS post_id,
-  ii.community AS community,
-  sum(g.ew * ii.score) AS w
-FROM catbird.item_communities__eng g
-INNER JOIN (
-  SELECT did, community, score FROM catbird.interested_in__stage WHERE rank < 10
-) ii ON g.engager_did = ii.did
-WHERE g.post_id % ${VOTE_PASSES} = ${k}
-GROUP BY post_id, community;
-
-"
-done
-
-ch --multiquery <<SQL
--- 1. Refresh InterestedIn (follows weight 2.0 + likes 1.0 + reposts 2.0 -> KnownFor, social_proof >= 2, top 50)
-INSERT INTO catbird.interested_in__stage (did, community, scene_id, score, social_proof, rank, updated_at)
+II_PASSES_SQL=""
+for (( k = 0; k < II_PASSES; k++ )); do
+  II_PASSES_SQL+="INSERT INTO catbird.interested_in__stage (did, community, scene_id, score, social_proof, rank, updated_at)
 WITH
-  kf AS (
-    SELECT did, community, scene_id, score
-    FROM catbird.known_for FINAL
-    WHERE version = '$VERSION' AND rank < 3
-  ),
   user_edges AS (
     SELECT did AS user_did, subject AS producer_did, 2.0 AS w
     FROM catbird.follows
-    WHERE is_deleted = 0
+    WHERE is_deleted = 0 AND cityHash64(did) % ${II_PASSES} = ${k}
     UNION ALL
     SELECT did AS user_did, subject_did AS producer_did, multiIf(kind = 'repost', 2.0, 1.0) AS w
     FROM catbird.engagements
-    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 7 DAY
+    WHERE is_deleted = 0 AND indexed_at >= now() - INTERVAL 7 DAY AND cityHash64(did) % ${II_PASSES} = ${k}
   ),
   agg AS (
     SELECT
@@ -253,7 +234,7 @@ WITH
       sum(u.w * k.score) AS raw_score,
       toUInt16(least(uniqExact(u.producer_did), 65535)) AS social_proof
     FROM user_edges u
-    INNER JOIN kf k ON u.producer_did = k.did
+    INNER JOIN catbird.refresh_phase2__kf k ON u.producer_did = k.did
     WHERE u.user_did != u.producer_did
     GROUP BY did, community
     HAVING social_proof >= 2
@@ -279,6 +260,43 @@ SELECT
   now() AS updated_at
 FROM ranked
 WHERE rnk <= 50;
+
+"
+done
+
+# Step 4c runs once per slice of the post ids; see the comment there.
+VOTE_PASSES="${REFRESH_VOTE_PASSES:-8}"
+if ! [[ "$VOTE_PASSES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "REFRESH_VOTE_PASSES must be a positive whole number" >&2
+  exit 1
+fi
+VOTE_PASSES_SQL=""
+for (( k = 0; k < VOTE_PASSES; k++ )); do
+  VOTE_PASSES_SQL+="INSERT INTO catbird.item_communities__votes (post_id, community, w)
+SELECT
+  g.post_id AS post_id,
+  ii.community AS community,
+  sum(g.ew * ii.score) AS w
+FROM catbird.item_communities__eng g
+INNER JOIN (
+  SELECT did, community, score FROM catbird.interested_in__stage WHERE rank < 10
+) ii ON g.engager_did = ii.did
+WHERE g.post_id % ${VOTE_PASSES} = ${k}
+GROUP BY post_id, community;
+
+"
+done
+
+ch --multiquery <<SQL
+-- 0. Materialize KnownFor (rank < 3) once on disk so all steps avoid repeated FINAL merges over 3.2M rows.
+CREATE TABLE catbird.refresh_phase2__kf
+ENGINE = MergeTree ORDER BY (did, rank) AS
+SELECT did, community, scene_id, score, rank, hide_from_recs
+FROM catbird.known_for FINAL
+WHERE version = '$VERSION' AND rank < 3;
+
+-- 1. Refresh InterestedIn (follows weight 2.0 + likes 1.0 + reposts 2.0 -> KnownFor, social_proof >= 2, top 50)
+${II_PASSES_SQL}
 
 -- 2. Refresh Producer Influence + Posting-Mode Mix + Account Role
 INSERT INTO catbird.producer_influence__stage
@@ -376,8 +394,8 @@ INSERT INTO catbird.author_mode_mix__stage
 WITH
   kf AS (
     SELECT did, community, score
-    FROM catbird.known_for FINAL
-    WHERE version = '$VERSION' AND rank = 0
+    FROM catbird.refresh_phase2__kf
+    WHERE rank = 0
   ),
   pi AS (
     SELECT did, max(followers_est) AS followers_est, any(role) AS role
@@ -387,12 +405,13 @@ WITH
   ident AS (
     SELECT did, argMax(handle, seq) AS handle
     FROM catbird.identities
+    WHERE did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
     GROUP BY did
   ),
   prof_labels AS (
     SELECT did, max(has(self_labels, '!no-unauthenticated')) AS no_unauth
     FROM catbird.profiles
-    WHERE is_deleted = 0
+    WHERE is_deleted = 0 AND did IN (SELECT did FROM catbird.refresh_phase2__kf WHERE rank = 0)
     GROUP BY did
   ),
   vis AS (

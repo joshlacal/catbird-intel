@@ -1,0 +1,178 @@
+{
+  "schema": "catbird-colab-v2-smoke-bench",
+  "started_utc": "2026-12-09T15:22:05Z",
+  "python": "3.13.16",
+  "host_ram_gb": 52.96,
+  "cpu_count": 12,
+  "nvidia_smi": "NVIDIA L4, 23034 MiB, 580.82.07",
+  "preinstalled": {
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1",
+    "sentence-transformers": "5.7.0",
+    "vllm": null,
+    "pyarrow": "23.0.1",
+    "onnx": null,
+    "onnxruntime": null,
+    "numpy": "2.4.6"
+  },
+  "gpu_name": "NVIDIA L4",
+  "vram_gb": 22.03,
+  "cuda_version": "13.0",
+  "compute_capability": [
+    8,
+    9
+  ],
+  "deps": {
+    "requested": [
+      "onnx",
+      "onnxruntime",
+      "onnxscript",
+      "sentence-transformers>=6.2.0",
+      "transformers>=5.27.0"
+    ],
+    "rc": 0,
+    "seconds": 1.63,
+    "tail": "",
+    "vllm_install": {
+      "skipped": true
+    },
+    "installed_versions": {
+      "torch": "2.14.1+cu130",
+      "transformers": "5.27.0",
+      "sentence-transformers": "6.3.0",
+      "vllm": null,
+      "tiktoken": "0.14.0",
+      "pyarrow": "23.0.1",
+      "onnx": "1.23.2",
+      "onnxruntime": "1.32.0",
+      "numpy": "2.4.6"
+    }
+  },
+  "drive_read": {
+    "health_150k": {
+      "file_id": "17LSL-9fZSSbRtUqO8rhtPKKN5wa7j3AX",
+      "path": "/content/catbird_v2/work/phase3_health_training_150k_v1_unlabeled.parquet",
+      "bytes": 22436763,
+      "sha256": "4bea16ece379a1c2f0e8d559bca97357b9eb653cc3f8083681d984cd07e0b538",
+      "seconds": 4.202,
+      "mb_per_sec": 5.09
+    },
+    "hot_export_days_visible": 51,
+    "hot_export_range": [
+      "2026-10-19",
+      "2026-12-08"
+    ],
+    "latest_day": "2026-12-08",
+    "latest_posts_download": {
+      "file_id": "1WYns-FY3D_WcBNojDfuXJQy0WqjVNH_w",
+      "path": "/content/catbird_v2/work/2026-12-08_posts.parquet",
+      "bytes": 602061890,
+      "sha256": "bac725dbc369aca8a622ed14741479e59764a8dfc860f394789c55e94e76ebfb",
+      "seconds": 20.705,
+      "mb_per_sec": 27.73
+    },
+    "latest_posts_total_rows": 3574877,
+    "latest_posts_clean_ge12chars": 3046231,
+    "latest_posts_top_langs": [
+      [
+        "en",
+        1793600
+      ],
+      [
+        "<empty>",
+        390406
+      ],
+      [
+        "ja",
+        312846
+      ],
+      [
+        "de",
+        118420
+      ],
+      [
+        "es",
+        89894
+      ],
+      [
+        "pt",
+        84458
+      ],
+      [
+        "fr",
+        61872
+      ],
+      [
+        "ko",
+        35096
+      ],
+      [
+        "nl",
+        29830
+      ],
+      [
+        "tr",
+        15718
+      ]
+    ]
+  },
+  "job_a_students": {
+    "target_kind": "timing_and_onnx_parity_proxy_only",
+    "me5-small": {
+      "error": "NotImplementedError: Could not run '_activation_cuda_96f42ba::gelu_forward' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom build process (if using custom build). If you are a Facebook employee using PyTorch on mobile, please visit https://fburl.com/ptmfixes for possible resolutions. '_activation_cuda_96f42ba::gelu_forward' is only available for these backends: [CUDA, Meta, BackendSelect, Python, FuncTorchDynamicLayerBackMode, Functionalize, Conjugate, Negative, ZeroTensor, ADInplaceOrView, AutogradOther, AutogradCPU, AutogradCUDA, AutogradHIP, AutogradXLA, AutogradMPS, AutogradIPU, AutogradXPU, AutogradHPU, AutogradVE, AutogradLazy, AutogradMTIA, AutogradMAIA, AutogradPrivateUse1, AutogradPrivateUse2, AutogradPrivateUse3, AutogradMeta, AutogradNestedTensor, Tracer, AutocastCPU, AutocastMTIA, AutocastMAIA, AutocastXPU, AutocastMPS, AutocastCUDA, FuncTorchBatched, BatchedNestedTensor, FuncTorchVmapMode, Batched, VmapMode, FuncTorchGradWrapper, PythonTLSSnapshot, FuncTorchDynamicLayerFrontMode, PreDispatch, PythonDispatcher].\n\nCUDA: registered at /build/source/torch-ext/torch_binding.cpp:231 [kernel]\nMeta: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [kernel]\nBackendSelect: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/core/BackendSelectFallbackKernel.cpp:3 [backend fallback]\nPython: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:192 [backend fallback]\nFuncTorchDynamicLayerBackMode: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/DynamicLayer.cpp:479 [backend fallback]\nFunctionalize: registered at /__w/pytorch/pytorch/aten/src/ATen/FunctionalizeFallbackKernel.cpp:411 [backend fallback]\nConjugate: registered at /__w/pytorch/pytorch/aten/src/ATen/ConjugateFallback.cpp:17 [backend fallback]\nNegative: registered at /__w/pytorch/pytorch/aten/src/ATen/native/NegateFallback.cpp:18 [backend fallback]\nZeroTensor: registered at /__w/pytorch/pytorch/aten/src/ATen/ZeroTensorFallback.cpp:115 [backend fallback]\nADInplaceOrView: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:103 [backend fallback]\nAutogradOther: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradCPU: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradCUDA: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradHIP: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradXLA: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradMPS: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradIPU: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradXPU: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradHPU: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradVE: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradLazy: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradMTIA: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradMAIA: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradPrivateUse1: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradPrivateUse2: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradPrivateUse3: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradMeta: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nAutogradNestedTensor: registered at /usr/local/lib/python3.13/dist-packages/torch/library.py:1012 [autograd kernel]\nTracer: registered at /__w/pytorch/pytorch/torch/csrc/autograd/TraceTypeManual.cpp:296 [backend fallback]\nAutocastCPU: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:333 [backend fallback]\nAutocastMTIA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:474 [backend fallback]\nAutocastMAIA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:512 [backend fallback]\nAutocastXPU: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:550 [backend fallback]\nAutocastMPS: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:224 [backend fallback]\nAutocastCUDA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:177 [backend fallback]\nFuncTorchBatched: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/LegacyBatchingRegistrations.cpp:730 [backend fallback]\nBatchedNestedTensor: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/LegacyBatchingRegistrations.cpp:757 [backend fallback]\nFuncTorchVmapMode: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/VmapModeRegistrations.cpp:22 [backend fallback]\nBatched: registered at /__w/pytorch/pytorch/aten/src/ATen/LegacyBatchingRegistrations.cpp:1072 [backend fallback]\nVmapMode: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/VmapModeRegistrations.cpp:32 [backend fallback]\nFuncTorchGradWrapper: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/TensorWrapper.cpp:210 [backend fallback]\nPythonTLSSnapshot: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:200 [backend fallback]\nFuncTorchDynamicLayerFrontMode: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/DynamicLayer.cpp:475 [backend fallback]\nPreDispatch: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:204 [backend fallback]\nPythonDispatcher: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:196 [backend fallback]\n"
+    },
+    "mmbert-small": {
+      "error": "NotImplementedError: Could not run '_rotary_cuda_1f615e8::apply_rotary' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom build process (if using custom build). If you are a Facebook employee using PyTorch on mobile, please visit https://fburl.com/ptmfixes for possible resolutions. '_rotary_cuda_1f615e8::apply_rotary' is only available for these backends: [CUDA, Meta, BackendSelect, Python, FuncTorchDynamicLayerBackMode, Functionalize, Conjugate, Negative, ZeroTensor, ADInplaceOrView, AutogradOther, AutogradCPU, AutogradCUDA, AutogradXLA, AutogradMPS, AutogradXPU, AutogradHPU, AutogradLazy, AutogradMTIA, AutogradMAIA, AutogradPrivateUse1, AutogradMeta, Tracer, AutocastCPU, AutocastMTIA, AutocastMAIA, AutocastXPU, AutocastMPS, AutocastCUDA, FuncTorchBatched, BatchedNestedTensor, FuncTorchVmapMode, Batched, VmapMode, FuncTorchGradWrapper, PythonTLSSnapshot, FuncTorchDynamicLayerFrontMode, PreDispatch, PythonDispatcher].\n\nCUDA: registered at /build/source/torch-ext/torch_binding.cpp:44 [kernel]\nMeta: registered at /__w/pytorch/pytorch/aten/src/ATen/core/MetaFallbackKernel.cpp:23 [backend fallback]\nBackendSelect: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/core/BackendSelectFallbackKernel.cpp:3 [backend fallback]\nPython: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:192 [backend fallback]\nFuncTorchDynamicLayerBackMode: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/DynamicLayer.cpp:479 [backend fallback]\nFunctionalize: registered at /__w/pytorch/pytorch/aten/src/ATen/FunctionalizeFallbackKernel.cpp:411 [backend fallback]\nConjugate: registered at /__w/pytorch/pytorch/aten/src/ATen/ConjugateFallback.cpp:17 [backend fallback]\nNegative: registered at /__w/pytorch/pytorch/aten/src/ATen/native/NegateFallback.cpp:18 [backend fallback]\nZeroTensor: registered at /__w/pytorch/pytorch/aten/src/ATen/ZeroTensorFallback.cpp:115 [backend fallback]\nADInplaceOrView: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:103 [backend fallback]\nAutogradOther: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:62 [backend fallback]\nAutogradCPU: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:66 [backend fallback]\nAutogradCUDA: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:74 [backend fallback]\nAutogradXLA: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:86 [backend fallback]\nAutogradMPS: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:94 [backend fallback]\nAutogradXPU: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:70 [backend fallback]\nAutogradHPU: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:107 [backend fallback]\nAutogradLazy: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:90 [backend fallback]\nAutogradMTIA: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:78 [backend fallback]\nAutogradMAIA: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:82 [backend fallback]\nAutogradPrivateUse1: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:111 [backend fallback]\nAutogradMeta: registered at /__w/pytorch/pytorch/aten/src/ATen/core/VariableFallbackKernel.cpp:98 [backend fallback]\nTracer: registered at /__w/pytorch/pytorch/torch/csrc/autograd/TraceTypeManual.cpp:296 [backend fallback]\nAutocastCPU: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:333 [backend fallback]\nAutocastMTIA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:474 [backend fallback]\nAutocastMAIA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:512 [backend fallback]\nAutocastXPU: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:550 [backend fallback]\nAutocastMPS: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:224 [backend fallback]\nAutocastCUDA: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/autocast_mode.cpp:177 [backend fallback]\nFuncTorchBatched: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/LegacyBatchingRegistrations.cpp:730 [backend fallback]\nBatchedNestedTensor: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/LegacyBatchingRegistrations.cpp:757 [backend fallback]\nFuncTorchVmapMode: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/VmapModeRegistrations.cpp:22 [backend fallback]\nBatched: registered at /__w/pytorch/pytorch/aten/src/ATen/LegacyBatchingRegistrations.cpp:1072 [backend fallback]\nVmapMode: fallthrough registered at /__w/pytorch/pytorch/aten/src/ATen/VmapModeRegistrations.cpp:32 [backend fallback]\nFuncTorchGradWrapper: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/TensorWrapper.cpp:210 [backend fallback]\nPythonTLSSnapshot: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:200 [backend fallback]\nFuncTorchDynamicLayerFrontMode: registered at /__w/pytorch/pytorch/aten/src/ATen/functorch/DynamicLayer.cpp:475 [backend fallback]\nPreDispatch: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:204 [backend fallback]\nPythonDispatcher: registered at /__w/pytorch/pytorch/aten/src/ATen/core/PythonFallbackKernel.cpp:196 [backend fallback]\n"
+    }
+  },
+  "job_b_eg2_teacher": {
+    "rows": 10000,
+    "seconds": 36.76,
+    "posts_per_sec": 272.0,
+    "batch_size": 128,
+    "peak_vram_gb": 4.36,
+    "load_seconds": 25.1
+  },
+  "job_b_student": {
+    "stage": "job_b_static_mlp_distill",
+    "train_rows": 8500,
+    "val_rows": 1500,
+    "compact_vocab_size": 32768,
+    "max_length": 96,
+    "epochs": 20,
+    "train_seconds": 2.59,
+    "val_mean_cosine_vs_eg2": 0.5093,
+    "val_pairwise_spearman_r": 0.6073,
+    "val_top10_neighbor_recall": 0.2036,
+    "fp32_onnx_mb": 33.13,
+    "int8_onnx_mb": 8.29,
+    "cpu_int8_1t": {
+      "threads": 1,
+      "pt_onnx_mean_cos": 0.999804,
+      "b1_ms_per_post": 0.104,
+      "b32_ms_per_post": 0.0363,
+      "b32_posts_per_sec": 27565.9
+    },
+    "cpu_int8_4t": {
+      "threads": 4,
+      "pt_onnx_mean_cos": 0.999804,
+      "b1_ms_per_post": 0.1,
+      "b32_ms_per_post": 0.0221,
+      "b32_posts_per_sec": 45263.9
+    },
+    "total_seconds": 5.54
+  },
+  "total_script_seconds": 184.84,
+  "finished_utc": "2026-12-09T15:25:10Z",
+  "status": "ok",
+  "drive_write": {
+    "folder_id": "1FmTa2VchfoN3rlzFYdXN5kfGCrnZUq7Y",
+    "file_id": "1T_nt_0MOx4cF7YiFrKJFri22V4xP4oaT",
+    "name": "smoke_bench_receipt.json",
+    "bytes": 15677,
+    "sha256": "d6091133e9668b4b8556b495bdf5bdda4f1611c8549601f1b8e2a833bed7ede5",
+    "md5": "4fdceb3462f7a544b6f36ed45004f83d",
+    "seconds": 2.519,
+    "mb_per_sec": 0.01
+  }
+}

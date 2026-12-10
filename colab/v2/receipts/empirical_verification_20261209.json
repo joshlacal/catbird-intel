@@ -1,0 +1,134 @@
+{
+  "schema": "catbird-colab-v2-empirical-verification",
+  "timestamp_utc": "2026-12-09T14:29:47Z",
+  "host_platform": "Darwin/arm64",
+  "torch_device": "mps",
+  "drive_io_live": {
+    "auth_mode": "ephemeral_1h_access_token_from_drive_file_oauth",
+    "health_150k_download": {
+      "file_id": "17LSL-9fZSSbRtUqO8rhtPKKN5wa7j3AX",
+      "path": "/var/folders/f6/7_1t6xsd07j6601z9xpxxbdw0000gn/T/tmpebhwtlje/phase3_health_training_150k_v1_unlabeled.parquet",
+      "bytes": 22436763,
+      "sha256": "4bea16ece379a1c2f0e8d559bca97357b9eb653cc3f8083681d984cd07e0b538",
+      "seconds": 1.362,
+      "mb_per_sec": 15.71
+    },
+    "hot_export_days_visible": 51,
+    "hot_export_range": [
+      "2026-10-19",
+      "2026-12-08"
+    ],
+    "latest_day_posts_bytes": 602061890,
+    "latest_day_posts_id": "1WYns-FY3D_WcBNojDfuXJQy0WqjVNH_w",
+    "drive_write_verified": {
+      "folder_id": "1FmTa2VchfoN3rlzFYdXN5kfGCrnZUq7Y",
+      "file_id": "1fi9f4o2BYS_7T3QJk9wrEkRN2VKlxVg2",
+      "name": "empirical_verification_receipt.json",
+      "bytes": 3913,
+      "sha256": "484154d43550195bc1ae557c526ae2c21974dd555bb5b91cca6998792a19c918",
+      "md5": "ad023a556482bc373134311e7c2a0360",
+      "seconds": 1.23,
+      "mb_per_sec": 0.0
+    }
+  },
+  "job_a_mmbert_small_local_bench": {
+    "stage": "job_a_student",
+    "device": "mps",
+    "backbone": "mmbert-small",
+    "repo": "jhu-clsp/mmBERT-small",
+    "revision": "abc32620dd4f6ab06f5fbe905dc25f310618e09f",
+    "license": "MIT",
+    "param_count": 140495621,
+    "train_rows": 489,
+    "val_rows": 23,
+    "epochs": 2,
+    "batch_size": 32,
+    "max_length": 128,
+    "train_seconds": 22.01,
+    "train_examples_per_sec": 44.4,
+    "peak_vram_gb": 0.0,
+    "init_val": {
+      "bce": 0.83569,
+      "mae": 0.35686
+    },
+    "history": [
+      {
+        "epoch": 1,
+        "train_bce": 0.43962,
+        "bce": 0.25844,
+        "mae": 0.03537
+      },
+      {
+        "epoch": 2,
+        "train_bce": 0.24888,
+        "bce": 0.2522,
+        "mae": 0.033
+      }
+    ],
+    "best_val_bce": 0.2522,
+    "loss_decreased": true,
+    "onnx": {
+      "fp32_path": "/Users/joshlacalamito/.gemini/antigravity/brain/744f4b62-6e3b-4753-81da-0984c10ee7ad/scratch/smoke-bench/job_a_mmbert_small/catbird_health_mmbert-small_fp32.onnx",
+      "fp32_mb": 536.41,
+      "fp32_max_prob_abs_err": 2e-06,
+      "int8_path": "/Users/joshlacalamito/.gemini/antigravity/brain/744f4b62-6e3b-4753-81da-0984c10ee7ad/scratch/smoke-bench/job_a_mmbert_small/catbird_health_mmbert-small_int8.onnx",
+      "int8_mb": 134.79,
+      "int8_excluded_nodes": [
+        "/health_head/Gemm"
+      ],
+      "int8_max_prob_abs_err": 0.102343,
+      "int8_mean_prob_abs_err": 0.008238,
+      "int8_parity_pass_lt_0_03": false,
+      "cpu_bench_fp32_2t": {
+        "threads": 2,
+        "b1_ms_per_post": 17.67,
+        "b32_ms_per_post": 14.66,
+        "b32_posts_per_sec": 68.2
+      },
+      "cpu_bench_int8_2t": {
+        "threads": 2,
+        "b1_ms_per_post": 19.56,
+        "b32_ms_per_post": 16.49,
+        "b32_posts_per_sec": 60.7
+      },
+      "cpu_bench_int8_4t": {
+        "threads": 4,
+        "b1_ms_per_post": 15.7,
+        "b32_ms_per_post": 13.04,
+        "b32_posts_per_sec": 76.7
+      }
+    },
+    "total_seconds": 45.32,
+    "note": "Local MPS structural + selective-INT8 ONNX parity & CPU latency benchmark (proxy regex targets; NOT real Qwen4 teacher labels)"
+  },
+  "job_b_eg2_m2v_50k_bench": {
+    "stage": "job_b_static_mlp_distill",
+    "train_rows": 35077,
+    "val_rows": 6190,
+    "compact_vocab_size": 32768,
+    "max_length": 96,
+    "epochs": 25,
+    "train_seconds": 21.76,
+    "val_mean_cosine_vs_eg2": 0.8974,
+    "val_pairwise_spearman_r": 0.5227,
+    "val_top10_neighbor_recall": 0.185,
+    "fp32_onnx_mb": 33.13,
+    "int8_onnx_mb": 8.29,
+    "cpu_int8_1t": {
+      "threads": 1,
+      "pt_onnx_mean_cos": 0.999928,
+      "b1_ms_per_post": 0.035,
+      "b32_ms_per_post": 0.0086,
+      "b32_posts_per_sec": 116140.2
+    },
+    "cpu_int8_4t": {
+      "threads": 4,
+      "pt_onnx_mean_cos": 0.999928,
+      "b1_ms_per_post": 0.03,
+      "b32_ms_per_post": 0.006,
+      "b32_posts_per_sec": 166613.3
+    },
+    "total_seconds": 23.34,
+    "note": "REAL 50,000 Bluesky s12m (text, EmbeddingGemma-2 256d) pairs distilled on Mac MPS + CPU ONNX Runtime bench"
+  }
+}

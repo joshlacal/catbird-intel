@@ -1,0 +1,61 @@
+{
+  "job_a_parity_sweep": {
+    "per_channel_QInt8_excl_head": {
+      "mb": 416.48,
+      "max_prob_abs_err": 0.04338,
+      "mean_prob_abs_err": 0.00431,
+      "pass_lt_0_03": false,
+      "cpu4t_posts_per_sec": 43.9
+    },
+    "per_channel_QUInt8_excl_head": {
+      "mb": 416.52,
+      "max_prob_abs_err": 0.18232,
+      "mean_prob_abs_err": 0.02499,
+      "pass_lt_0_03": false,
+      "cpu4t_posts_per_sec": 11.3
+    },
+    "per_channel_QInt8_excl_head_and_Wo_Wi": {
+      "mb": 508.9,
+      "max_prob_abs_err": 0.04425,
+      "mean_prob_abs_err": 0.00352,
+      "pass_lt_0_03": false,
+      "cpu4t_posts_per_sec": 18.5
+    },
+    "per_channel_QInt8_excl_head_and_mlp": {
+      "mb": 499.68,
+      "max_prob_abs_err": 0.03021,
+      "mean_prob_abs_err": 0.00369,
+      "pass_lt_0_03": false,
+      "cpu4t_posts_per_sec": 20.3
+    }
+  },
+  "job_b_centered": {
+    "stage": "job_b_static_mlp_distill",
+    "train_rows": 35077,
+    "val_rows": 6190,
+    "compact_vocab_size": 32768,
+    "max_length": 96,
+    "epochs": 25,
+    "train_seconds": 44.86,
+    "val_mean_cosine_vs_eg2": 0.5875,
+    "val_pairwise_spearman_r": 0.5708,
+    "val_top10_neighbor_recall": 0.2212,
+    "fp32_onnx_mb": 33.13,
+    "int8_onnx_mb": 8.29,
+    "cpu_int8_1t": {
+      "threads": 1,
+      "pt_onnx_mean_cos": 0.999709,
+      "b1_ms_per_post": 0.032,
+      "b32_ms_per_post": 0.0089,
+      "b32_posts_per_sec": 112975.2
+    },
+    "cpu_int8_4t": {
+      "threads": 4,
+      "pt_onnx_mean_cos": 0.999709,
+      "b1_ms_per_post": 0.03,
+      "b32_ms_per_post": 0.0062,
+      "b32_posts_per_sec": 162520.8
+    },
+    "total_seconds": 47.33
+  }
+}

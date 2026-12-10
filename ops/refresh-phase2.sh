@@ -33,7 +33,22 @@
 #   REFRESH_MAX_THREADS            query threads (default 4, leaves room for ingest)
 set -Eeuo pipefail
 
-VERSION="${1:-$(clickhouse-client -q "SELECT toString(version) FROM catbird.known_for ORDER BY version DESC LIMIT 1")}"
+# Never pick version via alphabetical `ORDER BY version DESC LIMIT 1`:
+# lexicographically 'v20261019' > 'cand5-full-matched', which pinned hourly refreshes
+# to the stale 1,500-community v20261019 taxonomy instead of 8,500-community cand5-full-matched.
+if [[ -n "${1:-}" ]]; then
+  VERSION="$1"
+elif [[ -n "${INTEL_COMMUNITY_VERSION:-}" ]]; then
+  VERSION="$INTEL_COMMUNITY_VERSION"
+else
+  VERSION="$(clickhouse-client -q "
+    SELECT toString(version)
+    FROM catbird.known_for FINAL
+    GROUP BY version
+    ORDER BY uniq(community) DESC, count() DESC, version DESC
+    LIMIT 1
+  ")"
+fi
 if [[ -z "$VERSION" ]]; then
   echo "No version found in catbird.known_for" >&2
   exit 1

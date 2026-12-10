@@ -5,6 +5,17 @@
  */
 import { existsSync } from "node:fs";
 import { ClickHouseWriter } from "./clickhouse.ts";
+import {
+  ClusterTrendsEngine,
+  COMMUNITY_VERSION_SQL,
+  DEFAULT_COMMUNITY_VERSION,
+  loadClusterTrendsFromClickHouse,
+  loadClusterTrendSampleTextsFromClickHouse,
+  parseTrendFeedParam,
+  selectCommunityVersion,
+  type TrendScopeMode,
+} from "./cluster_trends.ts";
+import { ClusterTrendsNamer } from "./cluster_trends_namer.ts";
 import { createDidKeyResolver } from "./did_resolver.ts";
 import {
   S17CatalogEngine,
@@ -129,11 +140,22 @@ let cacheRefreshedAt: string | null = null;
 let activeCatalogEngine: S17CatalogEngine | null = null;
 let activeLiveOnboarding: LiveOnboardingEngine | null = null;
 let activeVectorStore: IntelVectorStore | null = null;
+let activeClusterTrends: ClusterTrendsEngine | null = null;
+let activeTrendsNamer: ClusterTrendsNamer | null = null;
+let authorModeAggregateStats: { total: number; active: number } | null = null;
 const publicFollowsCache = new Map<string, { expiresAt: number; dids: string[] }>();
 
 export function installVectorStore(store: IntelVectorStore | null) {
   activeVectorStore = store;
   publicFollowsCache.clear();
+}
+
+export function installClusterTrendsEngine(engine: ClusterTrendsEngine | null) {
+  activeClusterTrends = engine;
+}
+
+export function installClusterTrendsNamer(namer: ClusterTrendsNamer | null) {
+  activeTrendsNamer = namer;
 }
 
 export function installCatalogEngine(engine: S17CatalogEngine | null) {
@@ -161,6 +183,7 @@ export function installServingSnapshot(snapshot: {
     subcultureToCommunities.set(row.seed_subculture, [...(subcultureToCommunities.get(row.seed_subculture) ?? []), row.community]);
   }
   authorModeByDid = new Map((snapshot.modes ?? []).map((row) => [row.did, row]));
+  authorModeAggregateStats = null;
   hiddenAlgoDids = new Set(snapshot.hiddenDids ?? []);
   noUnauthDids = new Set(snapshot.noUnauthDids ?? []);
   defaultCommunities = [...itemsByCommunity.keys()].slice(0, 12);
@@ -214,19 +237,49 @@ async function queryJsonEachRow<T>(sql: string): Promise<T[]> {
     .map((line) => JSON.parse(line) as T);
 }
 
-export async function refreshServingCache(): Promise<{
+type RefreshServingCacheResult = {
   communities: number;
   candidate_posts: number;
   directory_entries: number;
   author_modes: number;
-}> {
-  const versionTxt = (
-    await ch.query("SELECT toString(version) FROM catbird.communities ORDER BY version DESC LIMIT 1 FORMAT TabSeparated")
-  ).trim();
+  cluster_trends: number;
+};
+
+let refreshInFlight: Promise<RefreshServingCacheResult> | null = null;
+const viewerTrendCommunitiesCache = new Map<string, { ts: number; communityIds: number[] }>();
+
+export async function refreshServingCache(
+  options: { skipRemoteNamer?: boolean } = {},
+): Promise<RefreshServingCacheResult> {
+  if (refreshInFlight) return refreshInFlight;
+  const run = refreshServingCacheInner(options);
+  refreshInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (refreshInFlight === run) refreshInFlight = null;
+  }
+}
+
+async function refreshServingCacheInner(
+  options: { skipRemoteNamer?: boolean } = {},
+): Promise<RefreshServingCacheResult> {
+  const versionRows = await queryJsonEachRow<{ version: string; community_count: number; row_count: number }>(
+    COMMUNITY_VERSION_SQL,
+  );
+  const versionTxt = selectCommunityVersion(
+    versionRows.map((r) => ({
+      version: String(r.version),
+      communityCount: Number(r.community_count),
+      rowCount: Number(r.row_count),
+    })),
+    process.env.INTEL_COMMUNITY_VERSION ?? null,
+  ) ?? DEFAULT_COMMUNITY_VERSION;
+  const safeVersion = versionTxt.replace(/[^a-zA-Z0-9._-]/g, "");
   const commRows = await queryJsonEachRow<CommunityMeta>(
     `SELECT community, scene_id, domain_id, size, label, seed_subculture, keywords, top_dids, top_followers
      FROM catbird.communities FINAL
-     WHERE version = '${versionTxt}'
+     WHERE version = '${safeVersion}'
      ORDER BY size DESC`,
   );
   const nextComms = new Map<number, CommunityMeta>();
@@ -297,48 +350,72 @@ export async function refreshServingCache(): Promise<{
     nextDir.set(cid, list);
   }
 
-  let modeRows: AuthorModeMix[] = [];
-  try {
-    modeRows = await queryJsonEachRow<AuthorModeMix>(
-      `SELECT did, handle, community, followers_est, total_events_14d,
-              orig_posts, reply_posts, quote_posts, reposts,
-              orig_political_share, reply_political_share, quote_political_share, repost_political_share,
-              overall_political_share, orig_heat_mean, overall_heat_mean,
-              follow_originals_only_eligible, recommend_mode, role, active_days_14d,
-              has_no_unauth_label, hide_from_algorithmic
-       FROM catbird.author_mode_mix FINAL`,
-    );
-  } catch (error) {
-    throw new Error(`Author-mode refresh failed: ${String(error)}`);
-  }
+  // Memory guardrail for cand5-full-matched (2.05M producers vs 96K in v20261019):
+  // When serving via S17 catalog / Intel v4 vector store, avoid materializing 2M AuthorModeMix
+  // JS objects into Bun heap every 120s (which would spike RSS by ~2-4 GiB on a 3 GiB cgroup).
+  const loadFullLegacyModes =
+    process.env.INTEL_LOAD_LEGACY_MODES === "1" || (!activeCatalogEngine && !activeVectorStore);
   const nextModes = new Map<string, AuthorModeMix>();
   const nextHidden = new Set<string>();
   const nextNoUnauth = new Set<string>();
-  for (const m of modeRows) {
-    const parsed: AuthorModeMix = {
-      ...m,
-      community: Number(m.community),
-      followers_est: Number(m.followers_est),
-      total_events_14d: Number(m.total_events_14d),
-      orig_posts: Number(m.orig_posts),
-      reply_posts: Number(m.reply_posts),
-      quote_posts: Number(m.quote_posts),
-      reposts: Number(m.reposts),
-      orig_political_share: Number(m.orig_political_share),
-      reply_political_share: Number(m.reply_political_share),
-      quote_political_share: Number(m.quote_political_share),
-      repost_political_share: Number(m.repost_political_share),
-      overall_political_share: Number(m.overall_political_share),
-      orig_heat_mean: Number(m.orig_heat_mean),
-      overall_heat_mean: Number(m.overall_heat_mean),
-      follow_originals_only_eligible: Number(m.follow_originals_only_eligible),
-      active_days_14d: Number(m.active_days_14d),
-      has_no_unauth_label: Number(m.has_no_unauth_label ?? 0),
-      hide_from_algorithmic: Number(m.hide_from_algorithmic ?? 0),
-    };
-    nextModes.set(m.did, parsed);
-    if (parsed.hide_from_algorithmic === 1) nextHidden.add(m.did);
-    if (parsed.has_no_unauth_label === 1) nextNoUnauth.add(m.did);
+  let nextModeStats: { total: number; active: number } | null = null;
+
+  if (loadFullLegacyModes) {
+    let modeRows: AuthorModeMix[] = [];
+    try {
+      modeRows = await queryJsonEachRow<AuthorModeMix>(
+        `SELECT did, handle, community, followers_est, total_events_14d,
+                orig_posts, reply_posts, quote_posts, reposts,
+                orig_political_share, reply_political_share, quote_political_share, repost_political_share,
+                overall_political_share, orig_heat_mean, overall_heat_mean,
+                follow_originals_only_eligible, recommend_mode, role, active_days_14d,
+                has_no_unauth_label, hide_from_algorithmic
+         FROM catbird.author_mode_mix FINAL`,
+      );
+    } catch (error) {
+      throw new Error(`Author-mode refresh failed: ${String(error)}`);
+    }
+    for (const m of modeRows) {
+      const parsed: AuthorModeMix = {
+        ...m,
+        community: Number(m.community),
+        followers_est: Number(m.followers_est),
+        total_events_14d: Number(m.total_events_14d),
+        orig_posts: Number(m.orig_posts),
+        reply_posts: Number(m.reply_posts),
+        quote_posts: Number(m.quote_posts),
+        reposts: Number(m.reposts),
+        orig_political_share: Number(m.orig_political_share),
+        reply_political_share: Number(m.reply_political_share),
+        quote_political_share: Number(m.quote_political_share),
+        repost_political_share: Number(m.repost_political_share),
+        overall_political_share: Number(m.overall_political_share),
+        orig_heat_mean: Number(m.orig_heat_mean),
+        overall_heat_mean: Number(m.overall_heat_mean),
+        follow_originals_only_eligible: Number(m.follow_originals_only_eligible),
+        active_days_14d: Number(m.active_days_14d),
+        has_no_unauth_label: Number(m.has_no_unauth_label ?? 0),
+        hide_from_algorithmic: Number(m.hide_from_algorithmic ?? 0),
+      };
+      nextModes.set(m.did, parsed);
+      if (parsed.hide_from_algorithmic === 1) nextHidden.add(m.did);
+      if (parsed.has_no_unauth_label === 1) nextNoUnauth.add(m.did);
+    }
+  } else {
+    try {
+      const aggRows = await queryJsonEachRow<{ total: number; active: number }>(
+        `SELECT count() AS total, countIf(total_events_14d > 0) AS active FROM catbird.author_mode_mix FINAL`,
+      );
+      if (aggRows[0]) {
+        nextModeStats = { total: Number(aggRows[0].total), active: Number(aggRows[0].active) };
+      }
+      const kfHidden = await queryJsonEachRow<{ did: string }>(
+        `SELECT DISTINCT did FROM catbird.known_for FINAL WHERE version = '${safeVersion}' AND hide_from_recs = true`,
+      );
+      for (const row of kfHidden) nextHidden.add(row.did);
+    } catch (error) {
+      throw new Error(`Author-mode aggregate refresh failed: ${String(error)}`);
+    }
   }
 
   // Also pull direct visibility declarations & profile !no-unauthenticated labels from Phase 0 tables
@@ -355,26 +432,49 @@ export async function refreshServingCache(): Promise<{
     throw new Error(`Visibility refresh failed: ${String(error)}`);
   }
 
+  let nextClusterTrends = activeClusterTrends;
+  try {
+    const [loadedTrends, sampleTextsByTrendId] = await Promise.all([
+      loadClusterTrendsFromClickHouse(queryJsonEachRow, safeVersion),
+      loadClusterTrendSampleTextsFromClickHouse(queryJsonEachRow, safeVersion),
+    ]);
+    if (loadedTrends) {
+      const namer = activeTrendsNamer ?? (process.env.GEMINI_API_KEY ? new ClusterTrendsNamer() : null);
+      if (namer && !activeTrendsNamer) activeTrendsNamer = namer;
+      await loadedTrends.enrichWithNamerAndSidecar({
+        namer: options.skipRemoteNamer ? null : namer,
+        sampleTextsByTrendId,
+      });
+      nextClusterTrends = loadedTrends;
+    }
+  } catch {
+    // Cluster trends tables may not yet be applied on older deployments; keep existing engine.
+  }
+
   communitiesById = nextComms;
   itemsByCommunity = nextItems;
   directoryByCommunity = nextDir;
   subcultureToCommunities = nextSubMap;
   authorModeByDid = nextModes;
+  authorModeAggregateStats = nextModeStats;
   hiddenAlgoDids = nextHidden;
   noUnauthDids = nextNoUnauth;
+  activeClusterTrends = nextClusterTrends;
   defaultCommunities = [...nextItems.entries()]
     .sort((a, b) => b[1].length - a[1].length)
     .slice(0, 12)
     .map(([cid]) => cid);
 
-  sourceCommunityVersion = versionTxt;
+  sourceCommunityVersion = safeVersion;
   cacheRefreshedAt = new Date().toISOString();
   userAffinityCache.clear();
+  viewerTrendCommunitiesCache.clear();
   return {
     communities: communitiesById.size,
     candidate_posts: itemRows.length,
     directory_entries: dirRows.length,
-    author_modes: nextModes.size,
+    author_modes: nextModeStats ? nextModeStats.total : nextModes.size,
+    cluster_trends: activeClusterTrends ? activeClusterTrends.describe().totalIndexedTrends : 0,
   };
 }
 
@@ -1990,18 +2090,23 @@ async function topicClusters(
   limit: number,
 ) {
   const cappedHours = Math.min(windowHours, 48);
+  const activeVersion = (process.env.INTEL_COMMUNITY_VERSION ?? sourceCommunityVersion ?? DEFAULT_COMMUNITY_VERSION)
+    .replace(/[^a-zA-Z0-9._-]/g, "");
+  // Join against known_for (cand5-full-matched) rather than author_mode_mix so community IDs
+  // stay aligned with IntelVectorStore's 8,500-community cand5 taxonomy.
   const volumeRows = await deps.query(
-    `SELECT m.community AS communityId, ` +
+    `SELECT k.community AS communityId, ` +
     `countIf(p.indexed_at >= now() - INTERVAL ${cappedHours} HOUR) AS currentCount, ` +
     `countIf(p.indexed_at < now() - INTERVAL ${cappedHours} HOUR AND ` +
     `p.indexed_at >= now() - INTERVAL ${cappedHours * 2} HOUR) AS previousCount, ` +
     `uniqExactIf(p.did, p.indexed_at >= now() - INTERVAL ${cappedHours} HOUR) AS authorCount ` +
-    `FROM (SELECT did, any(indexed_at) AS indexed_at FROM catbird.posts ` +
-    `WHERE rkey_date >= toDate(now() - INTERVAL ${cappedHours * 2} HOUR) ` +
-    `AND indexed_at >= now() - INTERVAL ${cappedHours * 2} HOUR ` +
-    `GROUP BY did, rkey HAVING max(is_deleted) = 0 LIMIT 250000) AS p ` +
-    `INNER JOIN (SELECT did, argMax(community, updated_at) AS community FROM catbird.author_mode_mix GROUP BY did) AS m ON p.did = m.did ` +
-    `GROUP BY m.community`,
+    `FROM catbird.posts AS p ` +
+    `INNER JOIN (SELECT did, community FROM catbird.known_for FINAL ` +
+    `WHERE version = '${activeVersion}' AND rank = 0 AND hide_from_recs = false) AS k ON p.did = k.did ` +
+    `WHERE p.rkey_date >= toDate(now() - INTERVAL ${cappedHours * 2} HOUR) ` +
+    `AND p.indexed_at >= now() - INTERVAL ${cappedHours * 2} HOUR ` +
+    `AND p.is_deleted = 0 ` +
+    `GROUP BY k.community`,
   );
   const volumes = new Map<number, JsonRow>();
   for (const row of volumeRows ?? []) {
@@ -2069,6 +2174,7 @@ export function createApiHandler(options: {
   catalogEngine?: S17CatalogEngine | null;
   liveOnboarding?: LiveOnboardingEngine | null;
   vectorStore?: IntelVectorStore | null;
+  clusterTrends?: ClusterTrendsEngine | null;
   queryClickHouse?: (sql: string) => Promise<JsonRow[]>;
   appViewFetch?: AppViewFetch;
   now?: () => number;
@@ -2082,6 +2188,8 @@ export function createApiHandler(options: {
     options.liveOnboarding ?? null : options.catalogEngine ? null : activeLiveOnboarding;
   const getVectorStore = () => Object.prototype.hasOwnProperty.call(options, "vectorStore") ?
     options.vectorStore ?? null : activeVectorStore;
+  const getClusterTrends = () => Object.prototype.hasOwnProperty.call(options, "clusterTrends") ?
+    options.clusterTrends ?? null : activeClusterTrends;
   const query: ClickHouseQuery = options.queryClickHouse ? async (sql) => {
     try { return await options.queryClickHouse!(sql); } catch { return null; }
   } : optionalClickHouseQuery;
@@ -2097,6 +2205,7 @@ export function createApiHandler(options: {
       const engine = getEngine();
       const live = engine ? getLive() : null;
       const vectorStore = getVectorStore();
+      const clusterTrends = getClusterTrends();
       if (path === "/health") return json({
         ok: true,
         ready_for_public_promotion: false,
@@ -2104,7 +2213,7 @@ export function createApiHandler(options: {
         telemetry_persistence: "disabled_pending_versioned_schema",
         communities: communitiesById.size,
         communities_with_posts: itemsByCommunity.size,
-        author_modes_cached: authorModeByDid.size,
+        author_modes_cached: authorModeAggregateStats ? authorModeAggregateStats.total : authorModeByDid.size,
         ...(vectorStore ? {
           vector_store_generation: vectorStore.manifest.generation,
           vector_store_producers: vectorStore.manifest.producerCount,
@@ -2116,6 +2225,12 @@ export function createApiHandler(options: {
           s17_communities: engine.bundle.communities.length,
           s17_scenes: engine.bundle.scenes.length,
           ...(live ? live.describe() : { onboarding_engine: "static" }),
+        } : {}),
+        ...(clusterTrends ? {
+          cluster_trends: {
+            ...clusterTrends.describe(),
+            ...(activeTrendsNamer ? { namer_active: activeTrendsNamer.isActive, namer_budget: activeTrendsNamer.getBudgetState() } : {}),
+          },
         } : {}),
       });
       const method = path.startsWith("/xrpc/") ? path.slice(6) : "blue.catbird.intel.getCommunity";
@@ -2267,6 +2382,151 @@ export function createApiHandler(options: {
         return json({ ...result });
       }
 
+      if (path === "/xrpc/blue.catbird.intel.getClusterTrends") {
+        if (!clusterTrends) {
+          return json({ error: "UpstreamUnavailable", message: "Cluster trends engine not loaded" }, 503);
+        }
+        const rawCommunityParams = [
+          ...url.searchParams.getAll("communityIds"),
+          ...url.searchParams.getAll("communityId"),
+        ];
+        const communityIds: number[] = [];
+        for (const entry of rawCommunityParams) {
+          for (const part of entry.split(",")) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            communityIds.push(integer(trimmed, 0, 0, 0xffffffff));
+          }
+        }
+        if (communityIds.length > 30) throw new InvalidRequest("At most 30 communityIds may be requested");
+        const sceneSlug = url.searchParams.get("sceneSlug")?.trim() || null;
+        if (sceneSlug && !/^[a-z0-9][a-z0-9-]{1,64}$/.test(sceneSlug)) {
+          throw new InvalidRequest("Invalid sceneSlug");
+        }
+        const scopeParam = url.searchParams.get("scope") ?? "auto";
+        if (!["auto", "community", "scene"].includes(scopeParam)) {
+          throw new InvalidRequest("scope must be auto, community, or scene");
+        }
+        const parseBool = (name: string, fallback: boolean): boolean => {
+          const v = url.searchParams.get(name);
+          if (v === null) return fallback;
+          if (v === "true" || v === "1") return true;
+          if (v === "false" || v === "0") return false;
+          throw new InvalidRequest(`${name} must be boolean`);
+        };
+        const rawMaxDunk = url.searchParams.get("maxDunkRatio");
+        let maxDunkRatio = 0.75;
+        if (rawMaxDunk !== null) {
+          const parsed = Number(rawMaxDunk);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10) {
+            throw new InvalidRequest("maxDunkRatio must be a number in 0..10");
+          }
+          maxDunkRatio = parsed;
+        }
+        const trendEligible = (uriOrDid: string, isUnauth: boolean, noUnauthLabel = 0): boolean => {
+          if (!eligibleOwner(uriOrDid, isUnauth, noUnauthLabel)) return false;
+          const owner = ownerDid(uriOrDid);
+          if (owner && vectorStore?.isHiddenFromRecommendations(owner)) return false;
+          if (owner && engine?.bundle.hideFromRecsDids?.includes(owner)) return false;
+          if (isUnauth && owner && engine?.bundle.noUnauthDids?.includes(owner)) return false;
+          return true;
+        };
+        const excludePolitical = parseBool("excludePolitical", true);
+        let effectiveCommunityIds: number[] | undefined = communityIds.length ? communityIds : undefined;
+        let personalizedForViewer = false;
+        if (!effectiveCommunityIds && !sceneSlug && viewer && viewer.startsWith("did:")) {
+          const safeDid = viewer.replace(/[^a-zA-Z0-9:._-]/g, "");
+          const safeVersion = clusterTrends.version.replace(/[^a-zA-Z0-9._-]/g, "");
+          const cacheKey = `${safeVersion}:${excludePolitical ? "np" : "all"}:${safeDid}`;
+          const useGlobalCache = query === optionalClickHouseQuery;
+          const nowMs = now();
+          const hit = useGlobalCache ? viewerTrendCommunitiesCache.get(cacheKey) : undefined;
+          let viewerCids: number[] = [];
+          if (hit && nowMs - hit.ts < 600_000) {
+            viewerCids = hit.communityIds;
+          } else if (safeDid && safeVersion) {
+            const polFilter = excludePolitical ? "AND coalesce(m.is_political, 0) = 0" : "";
+            const rows = await query(
+              `SELECT k.community AS community ` +
+              `FROM catbird.known_for FINAL AS k ` +
+              `INNER JOIN (SELECT subject FROM catbird.follows FINAL WHERE did = '${safeDid}' AND is_deleted = 0) AS f ON k.did = f.subject ` +
+              `LEFT JOIN (SELECT community, is_junk, is_adult, is_political FROM catbird.community_meta FINAL) AS m ON k.community = m.community ` +
+              `WHERE k.version = '${safeVersion}' ` +
+              `AND k.did IN (SELECT subject FROM catbird.follows FINAL WHERE did = '${safeDid}' AND is_deleted = 0) ` +
+              `AND k.rank <= 1 AND k.hide_from_recs = false ` +
+              `AND coalesce(m.is_junk, 0) = 0 AND coalesce(m.is_adult, 0) = 0 ${polFilter} ` +
+              `GROUP BY k.community ORDER BY sum(k.score) DESC LIMIT 15`,
+            );
+            for (const row of rows ?? []) {
+              const cid = numberValue(row, "community", "communityId", "community_id");
+              if (cid !== undefined && Number.isFinite(cid) && !viewerCids.includes(Math.trunc(cid))) {
+                viewerCids.push(Math.trunc(cid));
+              }
+            }
+            if (useGlobalCache) {
+              if (viewerTrendCommunitiesCache.size > 2000) viewerTrendCommunitiesCache.clear();
+              viewerTrendCommunitiesCache.set(cacheKey, { ts: nowMs, communityIds: viewerCids });
+            }
+          }
+          if (viewerCids.length > 0) {
+            effectiveCommunityIds = viewerCids;
+            personalizedForViewer = true;
+          }
+        }
+        const queryOpts = {
+          communityIds: effectiveCommunityIds,
+          sceneSlug,
+          scope: scopeParam as TrendScopeMode,
+          dedup: parseBool("dedup", true),
+          excludePolitical,
+          maxDunkRatio,
+          includePosts: parseBool("includePosts", true),
+          samplePostLimit: integer(url.searchParams.get("samplePostLimit"), 5, 1, 20),
+          limit: integer(url.searchParams.get("limit"), 15, 1, 50),
+          cursor: integer(url.searchParams.get("cursor"), 0, 0, 10000),
+          unauthenticated,
+          isEligibleOwner: trendEligible,
+        };
+        let result = clusterTrends.getClusterTrends(queryOpts);
+        if (personalizedForViewer && result.trends.length === 0 && queryOpts.cursor === 0) {
+          result = clusterTrends.getClusterTrends({ ...queryOpts, communityIds: undefined });
+          personalizedForViewer = false;
+        }
+        return json({ ...result, unauthenticated });
+      }
+
+      if (path === "/xrpc/blue.catbird.intel.getClusterTrendFeed") {
+        if (!clusterTrends) {
+          return json({ error: "UpstreamUnavailable", message: "Cluster trends engine not loaded" }, 503);
+        }
+        const trendRef = url.searchParams.get("trendId") ?? url.searchParams.get("feed");
+        if (!trendRef) throw new InvalidRequest("Missing required parameter: trendId");
+        const rawCutoff = url.searchParams.get("baseline_score_cutoff");
+        let controls: ServingControls = {};
+        if (rawCutoff !== null) {
+          try { controls = parseControls({ baseline_score_cutoff: JSON.parse(rawCutoff) }); }
+          catch { throw new InvalidRequest("Invalid baseline_score_cutoff"); }
+        }
+        const trendEligible = (uriOrDid: string, isUnauth: boolean, noUnauthLabel = 0): boolean => {
+          if (!eligibleOwner(uriOrDid, isUnauth, noUnauthLabel)) return false;
+          const owner = ownerDid(uriOrDid);
+          if (owner && vectorStore?.isHiddenFromRecommendations(owner)) return false;
+          if (owner && engine?.bundle.hideFromRecsDids?.includes(owner)) return false;
+          if (isUnauth && owner && engine?.bundle.noUnauthDids?.includes(owner)) return false;
+          return true;
+        };
+        const result = clusterTrends.getClusterTrendFeed({
+          trendId: trendRef,
+          limit: integer(url.searchParams.get("limit"), 30, 1, 100),
+          cursor: integer(url.searchParams.get("cursor"), 0, 0, 100000),
+          controls,
+          unauthenticated,
+          isEligibleOwner: trendEligible,
+        });
+        if (!result) return json({ error: "TrendNotFound" }, 404);
+        return json({ ...result });
+      }
+
       if (path === "/xrpc/blue.catbird.onboarding.getCatalog") {
         if (!engine) return json({ error: "UpstreamUnavailable", message: "S17 catalog bundle not loaded" }, 503);
         const seedFollowDids = parseDidArray(url.searchParams.getAll("seedFollowDids"), "seedFollowDids", 100);
@@ -2286,6 +2546,32 @@ export function createApiHandler(options: {
         if (rawCutoff !== null) {
           try { controls = parseControls({ baseline_score_cutoff: JSON.parse(rawCutoff) }); }
           catch { throw new InvalidRequest("Invalid baseline_score_cutoff"); }
+        }
+        const feedParam = url.searchParams.get("feed");
+        const explicitTrendId = url.searchParams.get("trendId");
+        const scopedTrendId = explicitTrendId ?? (feedParam ? parseTrendFeedParam(feedParam) : null);
+        if (scopedTrendId) {
+          if (!clusterTrends) {
+            return json({ error: "UpstreamUnavailable", message: "Cluster trends engine not loaded" }, 503);
+          }
+          const trendEligible = (uriOrDid: string, isUnauth: boolean, noUnauthLabel = 0): boolean => {
+            if (!eligibleOwner(uriOrDid, isUnauth, noUnauthLabel)) return false;
+            const owner = ownerDid(uriOrDid);
+            if (owner && vectorStore?.isHiddenFromRecommendations(owner)) return false;
+            if (owner && engine?.bundle.hideFromRecsDids?.includes(owner)) return false;
+            if (isUnauth && owner && engine?.bundle.noUnauthDids?.includes(owner)) return false;
+            return true;
+          };
+          const trendFeed = clusterTrends.getClusterTrendFeed({
+            trendId: scopedTrendId,
+            limit: integer(url.searchParams.get("limit"), 30, 1, 100),
+            cursor: integer(url.searchParams.get("cursor"), 0, 0, 100000),
+            controls,
+            unauthenticated,
+            isEligibleOwner: trendEligible,
+          });
+          if (!trendFeed) return json({ error: "TrendNotFound" }, 404);
+          return json({ ...trendFeed });
         }
         const actorParam = url.searchParams.get("actor");
         if (actorParam && actorParam !== viewer) return json({ error: "ActorNotAuthorized" }, 403);
@@ -2353,8 +2639,12 @@ export function createApiHandler(options: {
       }
       if (path === "/xrpc/blue.catbird.intel.getAuthorModes") {
         // Aggregate operational diagnostics only; no inferred political profile of an identified author.
-        return json({ total_producers_scored: authorModeByDid.size,
-          active_producers_in_window: [...authorModeByDid.values()].filter((author) => author.total_events_14d > 0).length,
+        const total = authorModeAggregateStats ? authorModeAggregateStats.total : authorModeByDid.size;
+        const active = authorModeAggregateStats
+          ? authorModeAggregateStats.active
+          : [...authorModeByDid.values()].filter((author) => author.total_events_14d > 0).length;
+        return json({ total_producers_scored: total,
+          active_producers_in_window: active,
           scoring_status: "legacy_heuristic_unqualified", individual_profiles_available: false });
       }
       if (path === "/xrpc/blue.catbird.onboarding.getSceneCards") {
@@ -2518,7 +2808,7 @@ if (import.meta.main) {
   }
   if (process.env.INTEL_SKIP_CLICKHOUSE !== "1") {
     try {
-      await refreshServingCache();
+      await refreshServingCache({ skipRemoteNamer: Boolean(process.env.GEMINI_API_KEY) });
       setInterval(() => {
         void refreshServingCache().catch((error) => console.error("cache refresh failed", String(error)));
       }, 120000);
@@ -2542,4 +2832,9 @@ if (import.meta.main) {
     fetch: createApiHandler({ authenticate, requireServiceAuth }),
   });
   console.log(`catbird-intel-api listening on ${server.url} (aud=${serviceAudience}, requireAuth=${requireServiceAuth})`);
+  if (process.env.INTEL_SKIP_CLICKHOUSE !== "1" && process.env.GEMINI_API_KEY) {
+    setTimeout(() => {
+      void refreshServingCache().catch((error) => console.error("initial Gemini trends enrichment failed", String(error)));
+    }, 50);
+  }
 }

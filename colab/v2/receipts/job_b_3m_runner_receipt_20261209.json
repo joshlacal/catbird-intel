@@ -1,0 +1,55 @@
+{
+  "session": "cbv2-l4-20261209T172024Z",
+  "gpu": "L4",
+  "high_mem": false,
+  "cap_units": 12.0,
+  "config_path": "/tmp/colab-swarm-worker.json",
+  "execute": true,
+  "entry_script": "/Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/job_b_embedder.py",
+  "drive_mode": "oauth_file",
+  "started_utc": "2026-12-09T17:20:24Z",
+  "usage_before": {
+    "balance": 7499.95,
+    "rate_per_hour": 0.0,
+    "active_assignments": 0
+  },
+  "sessions_before": "[colab] No active sessions found on server.",
+  "usage_during_alloc": {
+    "balance": 7499.95,
+    "rate_per_hour": 2.73,
+    "active_assignments": 1
+  },
+  "bounded_exec_timeout_s": 14241,
+  "exec_rc": 0,
+  "exec_seconds": 12261.83,
+  "usage_post_exec": {
+    "balance": 7491.37,
+    "rate_per_hour": 2.73,
+    "active_assignments": 1
+  },
+  "downloads": [
+    {
+      "remote": "/content/catbird_v2/out/distill_m2v_receipt.json",
+      "local": "/Users/joshlacalamito/catbird-lake-local/colab-v2-job-b-3m/distill_m2v_receipt.json",
+      "rc": 0,
+      "bytes": 2292,
+      "sha256": "9fe482b1f8b9c958d542913c315d7b04b72b50d7d50039a3f103fc39ba9d3ecc"
+    },
+    {
+      "remote": "/content/catbird_v2/out/job_b_embedder_bundle.tar.gz",
+      "local": "/Users/joshlacalamito/catbird-lake-local/colab-v2-job-b-3m/job_b_embedder_bundle.tar.gz",
+      "rc": 0,
+      "bytes": 19060041,
+      "sha256": "80df36c6a1350bfe2f86feb0e4b43c20b1eae7880c498579b65ea12826a297c1"
+    }
+  ],
+  "sessions_after": "[colab] No active sessions found on server.",
+  "usage_after": {
+    "balance": 7491.37,
+    "rate_per_hour": 0.0,
+    "active_assignments": 0
+  },
+  "total_wall_seconds": 12446.79,
+  "finished_utc": "2026-12-09T20:47:51Z",
+  "measured_units_spent": 8.58
+}

@@ -1,0 +1,48 @@
+{
+  "session": "cbv2-l4-20261209T152106Z",
+  "gpu": "L4",
+  "high_mem": false,
+  "cap_units": 3.0,
+  "config_path": "/tmp/colab-swarm-worker.json",
+  "execute": true,
+  "entry_script": "/Users/joshlacalamito/Developer/Catbird+Petrel/.jj-ws/swarm-colab-worker/colab/v2/smoke_bench.py",
+  "drive_mode": "ephemeral",
+  "started_utc": "2026-12-09T15:21:06Z",
+  "usage_before": {
+    "balance": 7500.0,
+    "rate_per_hour": 0.08,
+    "active_assignments": 1
+  },
+  "sessions_before": "[?] m-s-use1d2-1re534ts7hxt | Hardware: CPU | Shape: Standard | Variant: DEFAULT",
+  "usage_during_alloc": {
+    "balance": 7500.0,
+    "rate_per_hour": 2.81,
+    "active_assignments": 2
+  },
+  "bounded_exec_timeout_s": 1000,
+  "exec_rc": 0,
+  "exec_seconds": 195.52,
+  "usage_post_exec": {
+    "balance": 7499.99,
+    "rate_per_hour": 2.73,
+    "active_assignments": 1
+  },
+  "downloads": [
+    {
+      "remote": "/content/catbird_v2/out/smoke_bench_receipt.json",
+      "local": "/Users/joshlacalamito/catbird-lake-local/colab-v2-smoke-l4/smoke_bench_receipt.json",
+      "rc": 0,
+      "bytes": 16041,
+      "sha256": "67f4d791af1a449cefd1f3e8cd9834eb0649f98c1509335cba1fc0f05e211c01"
+    }
+  ],
+  "sessions_after": "[colab] No active sessions found on server.",
+  "usage_after": {
+    "balance": 7499.99,
+    "rate_per_hour": 0.0,
+    "active_assignments": 0
+  },
+  "total_wall_seconds": 256.49,
+  "finished_utc": "2026-12-09T15:25:22Z",
+  "measured_units_spent": 0.01
+}

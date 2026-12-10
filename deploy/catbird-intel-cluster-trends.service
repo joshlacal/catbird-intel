@@ -1,0 +1,19 @@
+[Unit]
+Description=Catbird Community Intelligence Localized Cluster Trends Refresh (cand5-full-matched)
+After=network-online.target clickhouse-server.service
+
+[Service]
+Type=oneshot
+User=josh
+Group=josh
+WorkingDirectory=/home/josh/catbird-intel
+Environment=INTEL_COMMUNITY_VERSION=cand5-full-matched
+Environment=TRENDS_ONLY_S17_CLEAN=0
+Environment=TRENDS_MAX_MEMORY_BYTES=2000000000
+Environment=TRENDS_SPILL_BYTES=800000000
+Environment=TRENDS_MAX_THREADS=4
+ExecStart=/home/josh/catbird-intel/ops/refresh-cluster-trends.sh
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=150%
+MemoryMax=1G

@@ -709,39 +709,39 @@ INSERT INTO catbird.scene_trend_candidates__stage
 WITH
   scene_agg AS (
     SELECT
-      scene_slug,
-      any(macro_category) AS macro_category,
-      dedup_key,
-      argMax(channel, rank_score) AS channel,
-      argMax(signal_key, rank_score) AS signal_key,
-      argMax(display_label, rank_score) AS display_label,
-      groupUniqArray(community) AS source_communities,
-      toUInt16(uniqExact(community)) AS distinct_communities,
-      toUInt32(sum(authors_6h)) AS authors_6h,
-      toUInt32(sum(posts_6h)) AS posts_6h,
-      toFloat32(sum(expected_authors_6h)) AS expected_authors_6h,
-      toFloat32(max(burst_z) + log1p(uniqExact(community))) AS burst_z,
-      toFloat32(max(lift)) AS lift,
-      toFloat32(max(rank_score) * (1.0 + 0.2 * least(uniqExact(community) - 1, 4))) AS rank_score,
-      toFloat32(avg(cluster_specificity)) AS cluster_specificity,
-      toUInt32(sum(engagers_6h)) AS engagers_6h,
-      toUInt32(sum(likes_6h)) AS likes_6h,
-      toUInt32(sum(reposts_6h)) AS reposts_6h,
-      toUInt32(sum(quote_authors_6h)) AS quote_authors_6h,
-      toUInt32(sum(reply_authors_6h)) AS reply_authors_6h,
-      max(global_replies) AS global_replies,
-      max(global_quotes) AS global_quotes,
-      toFloat32(avg(dunk_ratio)) AS dunk_ratio,
-      toFloat32(max(global_dunk_ratio)) AS global_dunk_ratio,
-      toFloat32(avg(political_share)) AS political_share,
-      toFloat32(avg(heat_mean)) AS heat_mean,
-      argMax(anchor_uri, rank_score) AS anchor_uri,
-      argMax(anchor_author_did, rank_score) AS anchor_author_did,
-      arraySlice(arrayDistinct(arrayFlatten(groupArray(post_uris))), 1, 40) AS post_uris,
-      arraySlice(arrayDistinct(arrayFlatten(groupArray(author_dids))), 1, 40) AS author_dids
-    FROM catbird.cluster_trend_candidates__stage
-    WHERE scene_slug != '' AND dunk_ratio <= 0.75
-    GROUP BY scene_slug, dedup_key
+      c.scene_slug AS scene_slug,
+      any(c.macro_category) AS macro_category,
+      c.dedup_key AS dedup_key,
+      argMax(c.channel, c.rank_score) AS channel,
+      argMax(c.signal_key, c.rank_score) AS signal_key,
+      argMax(c.display_label, c.rank_score) AS display_label,
+      groupUniqArray(c.community) AS source_communities,
+      toUInt16(uniqExact(c.community)) AS distinct_communities,
+      toUInt32(sum(c.authors_6h)) AS authors_6h,
+      toUInt32(sum(c.posts_6h)) AS posts_6h,
+      toFloat32(sum(c.expected_authors_6h)) AS expected_authors_6h,
+      toFloat32(max(c.burst_z) + log1p(uniqExact(c.community))) AS burst_z,
+      toFloat32(max(c.lift)) AS lift,
+      toFloat32(max(c.rank_score) * (1.0 + 0.2 * least(uniqExact(c.community) - 1, 4))) AS rank_score,
+      toFloat32(avg(c.cluster_specificity)) AS cluster_specificity,
+      toUInt32(sum(c.engagers_6h)) AS engagers_6h,
+      toUInt32(sum(c.likes_6h)) AS likes_6h,
+      toUInt32(sum(c.reposts_6h)) AS reposts_6h,
+      toUInt32(sum(c.quote_authors_6h)) AS quote_authors_6h,
+      toUInt32(sum(c.reply_authors_6h)) AS reply_authors_6h,
+      max(c.global_replies) AS global_replies,
+      max(c.global_quotes) AS global_quotes,
+      toFloat32(avg(c.dunk_ratio)) AS dunk_ratio,
+      toFloat32(max(c.global_dunk_ratio)) AS global_dunk_ratio,
+      toFloat32(avg(c.political_share)) AS political_share,
+      toFloat32(avg(c.heat_mean)) AS heat_mean,
+      argMax(c.anchor_uri, c.rank_score) AS anchor_uri,
+      argMax(c.anchor_author_did, c.rank_score) AS anchor_author_did,
+      arraySlice(arrayDistinct(arrayFlatten(groupArray(c.post_uris))), 1, 40) AS post_uris,
+      arraySlice(arrayDistinct(arrayFlatten(groupArray(c.author_dids))), 1, 40) AS author_dids
+    FROM catbird.cluster_trend_candidates__stage AS c
+    WHERE c.scene_slug != '' AND c.dunk_ratio <= 0.75
+    GROUP BY c.scene_slug, c.dedup_key
   ),
   ranked AS (
     SELECT
@@ -828,15 +828,15 @@ WITH
   ),
   meta AS (
     SELECT
-      did, rkey,
-      argMax(indexed_at, rev) AS indexed_at,
-      argMax(politicalness, rev) AS politicalness,
-      argMax(heat, rev) AS heat,
-      argMax(is_deleted, rev) AS del
-    FROM catbird.posts
-    WHERE rkey_date >= today() - 14
-      AND (did, rkey) IN (SELECT author_did, rkey FROM exploded)
-    GROUP BY did, rkey
+      p.did AS did, p.rkey AS rkey,
+      argMax(p.indexed_at, p.rev) AS indexed_at,
+      argMax(p.politicalness, p.rev) AS politicalness,
+      argMax(p.heat, p.rev) AS heat,
+      argMax(p.is_deleted, p.rev) AS del
+    FROM catbird.posts AS p
+    WHERE p.rkey_date >= today() - 14
+      AND (p.did, p.rkey) IN (SELECT author_did, rkey FROM exploded)
+    GROUP BY p.did, p.rkey
     HAVING del = 0
   )
 SELECT

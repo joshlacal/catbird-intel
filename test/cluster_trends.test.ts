@@ -769,6 +769,20 @@ describe("ClusterTrendsEngine: intra-merge, cross-cluster dedup, sparse scene ro
     expect(res.body.clusters[0].postCount).toBe(40);
   });
 
+  test("authenticated getClusterTrends without communityIds personalizes to viewer followed cand5 communities", async () => {
+    capturedSql.length = 0;
+    const res = await get(
+      "/xrpc/blue.catbird.intel.getClusterTrends?scope=community",
+      signBffHeaders("blue.catbird.intel.getClusterTrends"),
+    );
+    expect(res.status).toBe(200);
+    expect(capturedSql).toHaveLength(1);
+    expect(capturedSql[0]).toContain("catbird.follows FINAL");
+    expect(capturedSql[0]).toContain("catbird.known_for FINAL");
+    expect(capturedSql[0]).toContain(VIEWER_DID);
+    expect(res.body.trends.map((t: any) => t.trendId)).toEqual(["c105_css_wrapped"]);
+  });
+
   test("/health exposes cluster_trends counts and unloaded engine returns 503", async () => {
     const health = await get("/health");
     expect(health.status).toBe(200);

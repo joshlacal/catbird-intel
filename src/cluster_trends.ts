@@ -913,7 +913,7 @@ export class ClusterTrendsEngine {
       const vectors = await fetchSidecarEmbeddings(textsToEmbed, {
         sidecarUrl: options.sidecarUrl,
         fetchImpl: options.fetchImpl,
-        timeoutMs: options.timeoutMs ?? 400,
+        timeoutMs: options.timeoutMs ?? Math.max(400, Math.min(4000, textsToEmbed.length * 4)),
       });
       for (const span of targetSpans) {
         const slice = vectors.slice(span.start, span.start + span.count).filter((v): v is QuantizedVector256 => v !== null);
@@ -931,7 +931,10 @@ export class ClusterTrendsEngine {
       return { embeddedCount, namerResult: null };
     }
 
-    const inputs: TrendNamerInput[] = allCommunityRows.map((row) => {
+    const prioritizedCommunityRows = [...allCommunityRows].sort(
+      (a, b) => a.rank - b.rank || b.rank_score - a.rank_score,
+    );
+    const inputs: TrendNamerInput[] = prioritizedCommunityRows.map((row) => {
       const extra = options.sampleTextsByTrendId?.get(row.trend_id);
       return {
         burstId: row.trend_id,
@@ -1324,4 +1327,59 @@ export async function loadClusterTrendsFromClickHouse(
       isPolitical: toNum(m.is_political) === 1,
     })),
   });
+}
+
+export async function loadClusterTrendSampleTextsFromClickHouse(
+  queryJson: <T>(sql: string) => Promise<T[]>,
+  version: string,
+): Promise<Map<string, { anchorText?: string; samplePostTexts?: string[] }>> {
+  const out = new Map<string, { anchorText?: string; samplePostTexts: string[] }>();
+  const safeVersion = version.replace(/[^a-zA-Z0-9._-]/g, "");
+  if (!safeVersion) return out;
+  try {
+    const rows = await queryJson<{
+      trend_id: string;
+      is_anchor: number;
+      rank: number;
+      text: string;
+    }>(
+      `SELECT tp.trend_id AS trend_id, tp.is_anchor AS is_anchor, tp.rank AS rank,
+              substringUTF8(replaceRegexpAll(p.text, '\\\\s+', ' '), 1, 280) AS text
+       FROM (
+         SELECT trend_id, post_uri, author_did, is_anchor, rank
+         FROM catbird.cluster_trend_posts FINAL
+         WHERE version = '${safeVersion}' AND (is_anchor = 1 OR rank <= 4)
+       ) AS tp
+       INNER JOIN (
+         SELECT did, rkey, argMax(text, rev) AS text, argMax(is_deleted, rev) AS is_del
+         FROM catbird.posts
+         WHERE rkey_date >= today() - 3
+           AND (did, rkey) IN (
+             SELECT author_did, splitByChar('/', post_uri)[-1]
+             FROM catbird.cluster_trend_posts FINAL
+             WHERE version = '${safeVersion}' AND (is_anchor = 1 OR rank <= 4)
+           )
+         GROUP BY did, rkey
+         HAVING is_del = 0
+       ) AS p ON p.did = tp.author_did AND p.rkey = splitByChar('/', tp.post_uri)[-1]
+       ORDER BY tp.trend_id ASC, tp.is_anchor DESC, tp.rank ASC`,
+    );
+    for (const r of rows) {
+      const txt = String(r.text ?? "").trim();
+      if (!txt) continue;
+      let bucket = out.get(r.trend_id);
+      if (!bucket) {
+        bucket = { samplePostTexts: [] };
+        out.set(r.trend_id, bucket);
+      }
+      if (Number(r.is_anchor) === 1 && !bucket.anchorText) {
+        bucket.anchorText = txt;
+      } else if (bucket.samplePostTexts.length < 4 && !bucket.samplePostTexts.includes(txt)) {
+        bucket.samplePostTexts.push(txt);
+      }
+    }
+  } catch {
+    // Graceful degradation if posts table is unavailable or empty.
+  }
+  return out;
 }

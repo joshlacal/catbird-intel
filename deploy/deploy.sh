@@ -9,12 +9,27 @@ DEST="/home/josh/catbird-intel"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 
 rsync -az --delete \
-  --exclude node_modules --exclude .jj --exclude .git --exclude '*.cursor' \
+  --exclude 'node_modules' \
+  --exclude '.jj' \
+  --exclude '.git' \
+  --exclude '*.cursor' \
+  --exclude '.env' \
+  --exclude '.env.*' \
+  --exclude '.venv' \
+  --exclude 'graph/.venv' \
+  --exclude 'graph/simgraph/target' \
+  --exclude 'target' \
+  --exclude '*.bak-*' \
+  --exclude 'models' \
+  --exclude 'data' \
+  --exclude '__pycache__' \
+  --exclude '*.pyc' \
   "$HERE/" "$HOST:$DEST/"
 
 ssh "$HOST" bash -s <<EOF
 set -euo pipefail
 cd "$DEST"
+chmod +x ops/*.sh deploy/*.sh 2>/dev/null || true
 ~/.bun/bin/bun install --production --frozen-lockfile
 for f in sql/*.sql; do clickhouse-client --multiquery < "\$f"; done
 for unit in deploy/*.service deploy/*.timer; do

@@ -576,7 +576,13 @@ export class ClusterTrendsNamer {
   constructor(options: ClusterTrendsNamerOptions = {}) {
     this.apiKey = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
     this.enabled = options.enabled ?? this.apiKey.length > 0;
-    this.serviceTier = options.serviceTier ?? "flex";
+    const envTier: GeminiServiceTier | undefined =
+      process.env.GEMINI_TRENDS_SERVICE_TIER === "standard"
+        ? "standard"
+        : process.env.GEMINI_TRENDS_SERVICE_TIER === "flex"
+          ? "flex"
+          : undefined;
+    this.serviceTier = options.serviceTier ?? envTier ?? "flex";
     this.flexFallbackToStandard = options.flexFallbackToStandard ?? true;
     this.cacheTtlMs = Math.max(
       60_000,

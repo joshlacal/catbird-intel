@@ -8,7 +8,7 @@ User=josh
 Group=josh
 WorkingDirectory=/home/josh/catbird-intel
 Environment=INTEL_COMMUNITY_VERSION=cand5-full-matched
-Environment=TRENDS_ONLY_S17_CLEAN=1
+Environment=TRENDS_ONLY_S17_CLEAN=0
 Environment=TRENDS_MAX_MEMORY_BYTES=2000000000
 Environment=TRENDS_SPILL_BYTES=800000000
 Environment=TRENDS_MAX_THREADS=4

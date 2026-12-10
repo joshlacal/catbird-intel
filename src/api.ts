@@ -10,6 +10,7 @@ import {
   COMMUNITY_VERSION_SQL,
   DEFAULT_COMMUNITY_VERSION,
   loadClusterTrendsFromClickHouse,
+  loadClusterTrendSampleTextsFromClickHouse,
   parseTrendFeedParam,
   selectCommunityVersion,
   type TrendScopeMode,
@@ -236,13 +237,33 @@ async function queryJsonEachRow<T>(sql: string): Promise<T[]> {
     .map((line) => JSON.parse(line) as T);
 }
 
-export async function refreshServingCache(): Promise<{
+type RefreshServingCacheResult = {
   communities: number;
   candidate_posts: number;
   directory_entries: number;
   author_modes: number;
   cluster_trends: number;
-}> {
+};
+
+let refreshInFlight: Promise<RefreshServingCacheResult> | null = null;
+const viewerTrendCommunitiesCache = new Map<string, { ts: number; communityIds: number[] }>();
+
+export async function refreshServingCache(
+  options: { skipRemoteNamer?: boolean } = {},
+): Promise<RefreshServingCacheResult> {
+  if (refreshInFlight) return refreshInFlight;
+  const run = refreshServingCacheInner(options);
+  refreshInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (refreshInFlight === run) refreshInFlight = null;
+  }
+}
+
+async function refreshServingCacheInner(
+  options: { skipRemoteNamer?: boolean } = {},
+): Promise<RefreshServingCacheResult> {
   const versionRows = await queryJsonEachRow<{ version: string; community_count: number; row_count: number }>(
     COMMUNITY_VERSION_SQL,
   );
@@ -413,11 +434,17 @@ export async function refreshServingCache(): Promise<{
 
   let nextClusterTrends = activeClusterTrends;
   try {
-    const loadedTrends = await loadClusterTrendsFromClickHouse(queryJsonEachRow, safeVersion);
+    const [loadedTrends, sampleTextsByTrendId] = await Promise.all([
+      loadClusterTrendsFromClickHouse(queryJsonEachRow, safeVersion),
+      loadClusterTrendSampleTextsFromClickHouse(queryJsonEachRow, safeVersion),
+    ]);
     if (loadedTrends) {
       const namer = activeTrendsNamer ?? (process.env.GEMINI_API_KEY ? new ClusterTrendsNamer() : null);
       if (namer && !activeTrendsNamer) activeTrendsNamer = namer;
-      await loadedTrends.enrichWithNamerAndSidecar({ namer });
+      await loadedTrends.enrichWithNamerAndSidecar({
+        namer: options.skipRemoteNamer ? null : namer,
+        sampleTextsByTrendId,
+      });
       nextClusterTrends = loadedTrends;
     }
   } catch {
@@ -441,6 +468,7 @@ export async function refreshServingCache(): Promise<{
   sourceCommunityVersion = safeVersion;
   cacheRefreshedAt = new Date().toISOString();
   userAffinityCache.clear();
+  viewerTrendCommunitiesCache.clear();
   return {
     communities: communitiesById.size,
     candidate_posts: itemRows.length,
@@ -2403,12 +2431,54 @@ export function createApiHandler(options: {
           if (isUnauth && owner && engine?.bundle.noUnauthDids?.includes(owner)) return false;
           return true;
         };
-        const result = clusterTrends.getClusterTrends({
-          communityIds: communityIds.length ? communityIds : undefined,
+        const excludePolitical = parseBool("excludePolitical", true);
+        let effectiveCommunityIds: number[] | undefined = communityIds.length ? communityIds : undefined;
+        let personalizedForViewer = false;
+        if (!effectiveCommunityIds && !sceneSlug && viewer && viewer.startsWith("did:")) {
+          const safeDid = viewer.replace(/[^a-zA-Z0-9:._-]/g, "");
+          const safeVersion = clusterTrends.version.replace(/[^a-zA-Z0-9._-]/g, "");
+          const cacheKey = `${safeVersion}:${excludePolitical ? "np" : "all"}:${safeDid}`;
+          const useGlobalCache = query === optionalClickHouseQuery;
+          const nowMs = now();
+          const hit = useGlobalCache ? viewerTrendCommunitiesCache.get(cacheKey) : undefined;
+          let viewerCids: number[] = [];
+          if (hit && nowMs - hit.ts < 600_000) {
+            viewerCids = hit.communityIds;
+          } else if (safeDid && safeVersion) {
+            const polFilter = excludePolitical ? "AND coalesce(m.is_political, 0) = 0" : "";
+            const rows = await query(
+              `SELECT k.community AS community ` +
+              `FROM catbird.known_for FINAL AS k ` +
+              `INNER JOIN (SELECT subject FROM catbird.follows FINAL WHERE did = '${safeDid}' AND is_deleted = 0) AS f ON k.did = f.subject ` +
+              `LEFT JOIN (SELECT community, is_junk, is_adult, is_political FROM catbird.community_meta FINAL) AS m ON k.community = m.community ` +
+              `WHERE k.version = '${safeVersion}' ` +
+              `AND k.did IN (SELECT subject FROM catbird.follows FINAL WHERE did = '${safeDid}' AND is_deleted = 0) ` +
+              `AND k.rank <= 1 AND k.hide_from_recs = false ` +
+              `AND coalesce(m.is_junk, 0) = 0 AND coalesce(m.is_adult, 0) = 0 ${polFilter} ` +
+              `GROUP BY k.community ORDER BY sum(k.score) DESC LIMIT 15`,
+            );
+            for (const row of rows ?? []) {
+              const cid = numberValue(row, "community", "communityId", "community_id");
+              if (cid !== undefined && Number.isFinite(cid) && !viewerCids.includes(Math.trunc(cid))) {
+                viewerCids.push(Math.trunc(cid));
+              }
+            }
+            if (useGlobalCache) {
+              if (viewerTrendCommunitiesCache.size > 2000) viewerTrendCommunitiesCache.clear();
+              viewerTrendCommunitiesCache.set(cacheKey, { ts: nowMs, communityIds: viewerCids });
+            }
+          }
+          if (viewerCids.length > 0) {
+            effectiveCommunityIds = viewerCids;
+            personalizedForViewer = true;
+          }
+        }
+        const queryOpts = {
+          communityIds: effectiveCommunityIds,
           sceneSlug,
           scope: scopeParam as TrendScopeMode,
           dedup: parseBool("dedup", true),
-          excludePolitical: parseBool("excludePolitical", true),
+          excludePolitical,
           maxDunkRatio,
           includePosts: parseBool("includePosts", true),
           samplePostLimit: integer(url.searchParams.get("samplePostLimit"), 5, 1, 20),
@@ -2416,7 +2486,12 @@ export function createApiHandler(options: {
           cursor: integer(url.searchParams.get("cursor"), 0, 0, 10000),
           unauthenticated,
           isEligibleOwner: trendEligible,
-        });
+        };
+        let result = clusterTrends.getClusterTrends(queryOpts);
+        if (personalizedForViewer && result.trends.length === 0 && queryOpts.cursor === 0) {
+          result = clusterTrends.getClusterTrends({ ...queryOpts, communityIds: undefined });
+          personalizedForViewer = false;
+        }
         return json({ ...result, unauthenticated });
       }
 
@@ -2733,7 +2808,7 @@ if (import.meta.main) {
   }
   if (process.env.INTEL_SKIP_CLICKHOUSE !== "1") {
     try {
-      await refreshServingCache();
+      await refreshServingCache({ skipRemoteNamer: Boolean(process.env.GEMINI_API_KEY) });
       setInterval(() => {
         void refreshServingCache().catch((error) => console.error("cache refresh failed", String(error)));
       }, 120000);
@@ -2757,4 +2832,9 @@ if (import.meta.main) {
     fetch: createApiHandler({ authenticate, requireServiceAuth }),
   });
   console.log(`catbird-intel-api listening on ${server.url} (aud=${serviceAudience}, requireAuth=${requireServiceAuth})`);
+  if (process.env.INTEL_SKIP_CLICKHOUSE !== "1" && process.env.GEMINI_API_KEY) {
+    setTimeout(() => {
+      void refreshServingCache().catch((error) => console.error("initial Gemini trends enrichment failed", String(error)));
+    }, 50);
+  }
 }

@@ -1,10 +1,10 @@
 [Unit]
-Description=Run Catbird Localized Cluster Trends Refresh every 20 minutes
+Description=Run Catbird Localized Cluster Trends Refresh every 15 minutes
 
 [Timer]
-OnCalendar=*:0/20
+OnCalendar=*:0/15
 Persistent=true
-RandomizedDelaySec=60
+RandomizedDelaySec=45
 
 [Install]
 WantedBy=timers.target

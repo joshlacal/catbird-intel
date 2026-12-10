@@ -1,0 +1,25 @@
+[Unit]
+Description=Catbird Community Intelligence EG2-M2V ONNX CPU Embedding Sidecar (256d q8)
+After=network.target
+
+[Service]
+Type=simple
+User=josh
+Group=josh
+WorkingDirectory=/home/josh/catbird-intel
+Environment=EG2_M2V_MODEL_DIR=/var/lib/catbird-intel/models/eg2-m2v-bsky-256d
+Environment=EG2_M2V_HOST=127.0.0.1
+Environment=EG2_M2V_PORT=3211
+Environment=EG2_M2V_THREADS=2
+ExecStart=/home/josh/.venvs/eg2-m2v/bin/python /home/josh/catbird-intel/ops/eg2_m2v_embed_sidecar.py
+Restart=always
+RestartSec=3
+Nice=10
+CPUQuota=150%
+MemoryHigh=600M
+MemoryMax=1G
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

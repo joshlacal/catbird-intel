@@ -607,7 +607,31 @@ WITH
   ),
   scored AS (
     SELECT
-      r.*,
+      r.community AS community,
+      r.channel AS channel,
+      r.signal_key AS signal_key,
+      r.dedup_key AS dedup_key,
+      r.display_label AS display_label,
+      r.authors_6h AS authors_6h,
+      r.posts_6h AS posts_6h,
+      r.expected_authors_6h AS expected_authors_6h,
+      r.burst_z AS burst_z,
+      r.lift AS lift,
+      r.engagers_6h AS engagers_6h,
+      r.likes_6h AS likes_6h,
+      r.reposts_6h AS reposts_6h,
+      r.quote_authors_6h AS quote_authors_6h,
+      r.reply_authors_6h AS reply_authors_6h,
+      r.global_replies AS global_replies,
+      r.global_quotes AS global_quotes,
+      r.dunk_ratio AS dunk_ratio,
+      r.global_dunk_ratio AS global_dunk_ratio,
+      r.political_share AS political_share,
+      r.heat_mean AS heat_mean,
+      r.anchor_uri AS anchor_uri,
+      r.anchor_author_did AS anchor_author_did,
+      r.post_uris AS post_uris,
+      r.author_dids AS author_dids,
       m.label AS community_label,
       m.macro_category AS macro_category,
       m.scene_slug AS scene_slug,
@@ -810,7 +834,8 @@ WITH
       argMax(heat, rev) AS heat,
       argMax(is_deleted, rev) AS del
     FROM catbird.posts
-    WHERE (did, rkey) IN (SELECT author_did, rkey FROM exploded)
+    WHERE rkey_date >= today() - 14
+      AND (did, rkey) IN (SELECT author_did, rkey FROM exploded)
     GROUP BY did, rkey
     HAVING del = 0
   )

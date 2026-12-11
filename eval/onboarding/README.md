@@ -1,8 +1,6 @@
 # Onboarding engine checks
 
-Scripts that measure and exercise the live onboarding engine (`src/onboarding_live.ts`) on a real
-serving bundle. None of them touches production; they read local files or talk to a local copy of
-the service.
+Use these scripts to measure the onboarding engine against local serving files. The HTTP walk sends requests to the selected API. If you supply a viewer DID (account identifier), it also reads that account’s public follow list from Bluesky for comparison.
 
 | Script | What it answers |
 |---|---|
@@ -18,9 +16,10 @@ The files below are the candidate bundle and pool in the Mac lake
 (`~/catbird-lake-local/s17-picker-v1-20261030/`).
 
 ```bash
-export INTEL_INTERNAL_BFF_SECRET=<any 32+ byte value, local only>
-INTEL_SERVING_BUNDLE_PATH=<lake>/intel_serving_v2.candidate-20261121.json \
-INTEL_ONBOARDING_POOL_PATH=<lake>/intel_onboarding_pool_v1.candidate-20261122.json \
+export INTEL_INTERNAL_BFF_SECRET="$(openssl rand -hex 32)"
+export INTEL_EVAL_DATA="$HOME/catbird-lake-local/s17-picker-v1-20261030"
+INTEL_SERVING_BUNDLE_PATH="$INTEL_EVAL_DATA/intel_serving_v2.candidate-20261121.json" \
+INTEL_ONBOARDING_POOL_PATH="$INTEL_EVAL_DATA/intel_onboarding_pool_v1.candidate-20261122.json" \
 INTEL_ONBOARDING_ENGINE=live INTEL_SKIP_CLICKHOUSE=1 INTEL_REQUIRE_AUTH=0 PORT=3298 \
 bun src/api.ts
 ```
@@ -32,8 +31,9 @@ To act as a signed-in viewer, run the proxy with the same secret and send reques
 
 ```bash
 UPSTREAM=http://127.0.0.1:3298 PORT=3299 bun eval/onboarding/dev_viewer_proxy.ts
-bun eval/onboarding/http_walk.ts did:plc:<a public account> http://127.0.0.1:3299
 ```
+
+In another terminal, run `bun eval/onboarding/http_walk.ts anon http://127.0.0.1:3299`. To include follow-list comparisons, replace `anon` with the public test account’s DID.
 
 The viewer comes from the `x-debug-viewer-did` request header, or from `VIEWER_DID` when the proxy
 is started with it. Use a public account that is not a team member's.

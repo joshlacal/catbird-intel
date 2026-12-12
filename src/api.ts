@@ -249,6 +249,97 @@ let refreshInFlight: Promise<RefreshServingCacheResult> | null = null;
 const viewerTrendCommunitiesCache = new Map<string, { ts: number; communityIds: number[] }>();
 let activeSampleTextsByTrendId = new Map<string, { anchorText?: string; samplePostTexts?: string[] }>();
 
+// Fingerprint of the tables behind the candidate-post and directory maps. They change only when
+// the intel refresh job publishes new tables (EXCHANGE TABLES, or a merge), so a refresh that finds
+// the same fingerprint keeps the maps it has instead of re-downloading ~380 MB of rows every 2 min.
+let communityTablesFingerprint: string | null = null;
+// Each table loads in this many community slices, so no single response holds the whole table.
+const COMMUNITY_TABLE_SLICES = 8;
+
+async function loadCommunityTablesFingerprint(): Promise<string | null> {
+  try {
+    const rows = await queryJsonEachRow<{ table: string; mtime: string; rows: string; parts: string }>(
+      `SELECT table, toString(max(modification_time)) AS mtime, toString(sum(rows)) AS rows,
+              toString(count()) AS parts
+       FROM system.parts
+       WHERE database = 'catbird' AND active AND table IN ('community_items', 'community_directory')
+       GROUP BY table
+       ORDER BY table`,
+    );
+    return rows.length === 2 ? JSON.stringify(rows) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadCommunityItemsAndDirectory(): Promise<{
+  items: Map<number, PostCandidate[]>;
+  directory: Map<number, DirectoryEntry[]>;
+  fingerprint: string | null;
+  reused: boolean;
+}> {
+  const fingerprint = await loadCommunityTablesFingerprint();
+  if (fingerprint !== null && fingerprint === communityTablesFingerprint && itemsByCommunity.size > 0) {
+    return { items: itemsByCommunity, directory: directoryByCommunity, fingerprint, reused: true };
+  }
+  const nextItems = new Map<number, PostCandidate[]>();
+  for (let slice = 0; slice < COMMUNITY_TABLE_SLICES; slice += 1) {
+    const itemRows = await queryJsonEachRow<PostCandidate>(
+      `SELECT community, rank, item_uri, did, rkey, toString(created_at) AS created_at,
+              engagers, expected_engagements, residual_score, community_score,
+              politicalness, heat, has_no_unauth_label, text_preview
+       FROM catbird.community_items FINAL
+       WHERE community % ${COMMUNITY_TABLE_SLICES} = ${slice}
+       ORDER BY community ASC, rank ASC`,
+    );
+    for (const it of itemRows) {
+      const cid = Number(it.community);
+      const list = nextItems.get(cid) ?? [];
+      list.push({
+        ...it,
+        community: cid,
+        rank: Number(it.rank),
+        engagers: Number(it.engagers),
+        expected_engagements: Number(it.expected_engagements),
+        residual_score: Number(it.residual_score),
+        community_score: Number(it.community_score),
+        politicalness: Number(it.politicalness),
+        heat: Number(it.heat),
+        has_no_unauth_label: Number(it.has_no_unauth_label ?? 0),
+      });
+      nextItems.set(cid, list);
+    }
+  }
+
+  const nextDir = new Map<number, DirectoryEntry[]>();
+  for (let slice = 0; slice < COMMUNITY_TABLE_SLICES; slice += 1) {
+    const dirRows = await queryJsonEachRow<DirectoryEntry>(
+      `SELECT community, kind, role, rank, uri_or_did, handle_or_name, description,
+              influence, adoption_count, hub_concentration, original_share, political_share, has_no_unauth_label
+       FROM catbird.community_directory FINAL
+       WHERE community % ${COMMUNITY_TABLE_SLICES} = ${slice}
+       ORDER BY community ASC, kind ASC, role ASC, rank ASC`,
+    );
+    for (const d of dirRows) {
+      const cid = Number(d.community);
+      const list = nextDir.get(cid) ?? [];
+      list.push({
+        ...d,
+        community: cid,
+        rank: Number(d.rank),
+        influence: Number(d.influence),
+        adoption_count: Number(d.adoption_count),
+        hub_concentration: Number(d.hub_concentration),
+        original_share: Number(d.original_share),
+        political_share: Number(d.political_share),
+        has_no_unauth_label: Number(d.has_no_unauth_label ?? 0),
+      });
+      nextDir.set(cid, list);
+    }
+  }
+  return { items: nextItems, directory: nextDir, fingerprint, reused: false };
+}
+
 export async function refreshServingCache(
   options: { skipRemoteNamer?: boolean } = {},
 ): Promise<RefreshServingCacheResult> {
@@ -301,55 +392,9 @@ async function refreshServingCacheInner(
     }
   }
 
-  const itemRows = await queryJsonEachRow<PostCandidate>(
-    `SELECT community, rank, item_uri, did, rkey, toString(created_at) AS created_at,
-            engagers, expected_engagements, residual_score, community_score,
-            politicalness, heat, has_no_unauth_label, text_preview
-     FROM catbird.community_items FINAL
-     ORDER BY community ASC, rank ASC`,
-  );
-  const nextItems = new Map<number, PostCandidate[]>();
-  for (const it of itemRows) {
-    const cid = Number(it.community);
-    const list = nextItems.get(cid) ?? [];
-    list.push({
-      ...it,
-      community: cid,
-      rank: Number(it.rank),
-      engagers: Number(it.engagers),
-      expected_engagements: Number(it.expected_engagements),
-      residual_score: Number(it.residual_score),
-      community_score: Number(it.community_score),
-      politicalness: Number(it.politicalness),
-      heat: Number(it.heat),
-      has_no_unauth_label: Number(it.has_no_unauth_label ?? 0),
-    });
-    nextItems.set(cid, list);
-  }
-
-  const dirRows = await queryJsonEachRow<DirectoryEntry>(
-    `SELECT community, kind, role, rank, uri_or_did, handle_or_name, description,
-            influence, adoption_count, hub_concentration, original_share, political_share, has_no_unauth_label
-     FROM catbird.community_directory FINAL
-     ORDER BY community ASC, kind ASC, role ASC, rank ASC`,
-  );
-  const nextDir = new Map<number, DirectoryEntry[]>();
-  for (const d of dirRows) {
-    const cid = Number(d.community);
-    const list = nextDir.get(cid) ?? [];
-    list.push({
-      ...d,
-      community: cid,
-      rank: Number(d.rank),
-      influence: Number(d.influence),
-      adoption_count: Number(d.adoption_count),
-      hub_concentration: Number(d.hub_concentration),
-      original_share: Number(d.original_share),
-      political_share: Number(d.political_share),
-      has_no_unauth_label: Number(d.has_no_unauth_label ?? 0),
-    });
-    nextDir.set(cid, list);
-  }
+  const communityTables = await loadCommunityItemsAndDirectory();
+  const nextItems = communityTables.items;
+  const nextDir = communityTables.directory;
 
   // Memory guardrail for cand5-full-matched (2.05M producers vs 96K in v20261019):
   // When serving via S17 catalog / Intel v4 vector store, avoid materializing 2M AuthorModeMix
@@ -456,6 +501,7 @@ async function refreshServingCacheInner(
   communitiesById = nextComms;
   itemsByCommunity = nextItems;
   directoryByCommunity = nextDir;
+  communityTablesFingerprint = communityTables.fingerprint;
   subcultureToCommunities = nextSubMap;
   authorModeByDid = nextModes;
   authorModeAggregateStats = nextModeStats;
@@ -473,8 +519,8 @@ async function refreshServingCacheInner(
   viewerTrendCommunitiesCache.clear();
   return {
     communities: communitiesById.size,
-    candidate_posts: itemRows.length,
-    directory_entries: dirRows.length,
+    candidate_posts: [...nextItems.values()].reduce((n, list) => n + list.length, 0),
+    directory_entries: [...nextDir.values()].reduce((n, list) => n + list.length, 0),
     author_modes: nextModeStats ? nextModeStats.total : nextModes.size,
     cluster_trends: activeClusterTrends ? activeClusterTrends.describe().totalIndexedTrends : 0,
   };
